@@ -5,7 +5,7 @@ import * as members from "@argentic/chest-sdk/members";
 import { db } from "./db.js";
 import { reconcile } from "./conversations.js";
 import { uploadFolder } from "./messages.js";
-import { refreshBadges } from "./notify.js";
+import { refreshBadges, remind } from "./notify.js";
 
 // What the Chest calls the tool for by itself, signed: the members'
 // lifecycle (POST /chest-events) and the nightly tidy (POST
@@ -50,13 +50,13 @@ export function memberEvent(request: Request): Promise<number> {
         await sql`update messages set mentions = array_remove(mentions, ${id}::text), repliers = array_remove(repliers, ${id}::text) where mentions @> array[${id}::text] or repliers @> array[${id}::text]`;
         await sql`update messages set pinned_by = null where pinned_by = ${id}`;
         await sql`delete from attachments where uploader = ${id}`;
-        for (const table of ["reactions", "saved", "drafts", "thread_follows", "conversation_members", "conversation_leaves", "people"]) {
+        for (const table of ["reactions", "saved", "drafts", "thread_follows", "conversation_members", "conversation_leaves", "people", "statuses", "sections"]) {
           await sql`delete from ${sql(table)} where member_id = ${id}`;
         }
         await sql`update conversations set created_by = null where created_by = ${id}`;
         if (conversations.length) await sql`update conversations c set last_message_id = coalesce(m.id, 0), last_message_at = m.at
           from (select x.id as conversation, max(m.id) as id, max(m.created_at) as at from unnest(${conversations}::bigint[]) x(id)
-            left join messages m on m.conversation_id = x.id and m.thread_id is null and m.kind = 'message' group by x.id) m
+            left join messages m on m.conversation_id = x.id and (m.thread_id is null or m.also_channel) and m.kind = 'message' group by x.id) m
           where c.id = m.conversation`;
         return conversations.length ? (await sql<{ member_id: string }[]>`select distinct member_id from conversation_members where conversation_id = any(${conversations}::bigint[])`).map(r => r.member_id) : [];
       });
@@ -95,5 +95,7 @@ export function scheduleRun(request: Request): Promise<number> {
       } while (after);
       await sql`delete from handled where at < now() - interval '30 days'`;
     },
+    // Every quarter hour: the Later reminders due.
+    reminders: remind,
   }, { seen });
 }

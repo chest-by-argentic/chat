@@ -1,13 +1,13 @@
 import { connect, type Channel, type Live } from "@argentic/chest-sdk/realtime/client";
-import type { Conversation, Details, FileInfo, Initial, Me, Message, Person, ReadEvent, Route, SearchResult, Sidebar, Thread, ThreadEvent, ThreadSummary } from "../shared/types.js";
+import type { ActivityItem, Conversation, Details, FileInfo, Initial, LaterItem, Me, Message, Mood, Person, ReadEvent, Route, SearchResult, Section, SharedFile, Sidebar, Thread, ThreadEvent, ThreadSummary } from "../shared/types.js";
 import { pathOf, routeOf } from "../shared/route.js";
 import { typingEvery, typingFor } from "../shared/rules.js";
 import { ApiError, del, get, patch, post, put } from "./api.js";
 
-// The page's state and everything that changes it: what the server
-// rendered, then the member's actions and the Chest's live events. One
+// The page's state and everything that changes it: what the server handed
+// the page, then the member's actions and the Chest's live events. One
 // store per page; components read slices of it (useStore) and call its
-// actions. Nothing here runs on the server but building the first state.
+// actions.
 
 // A message the page shows: one of the tool's, or one being sent (a
 // negative id until the tool answers).
@@ -16,15 +16,34 @@ export type Shown = Message & { pending?: "sending" | "failed"; key?: string; ou
 
 type PageState = { conversation: number; messages: Shown[]; before: boolean; after: boolean; loading: boolean; newLine: number | null; focus: number | null };
 type ThreadState = { root: Shown; replies: Shown[]; more: boolean; following: boolean; lastRead: number; loading: boolean };
-export type ListView = "threads" | "mentions" | "saved" | "drafts";
-type ListState = { view: ListView; messages: Message[]; threads: ThreadSummary[]; more: boolean; loading: boolean };
+export type ListView = "threads" | "activity" | "later" | "drafts";
+type ListState = {
+  view: ListView;
+  // activity: all, mentions, reactions; later: progress, done; drafts: drafts, sent
+  tab: string;
+  messages: Message[];
+  threads: ThreadSummary[];
+  activity: ActivityItem[];
+  later: LaterItem[];
+  more: boolean;
+  loading: boolean;
+};
 type SearchState = { q: string; messages: Message[]; cursor: string | null; through: string | null; loading: boolean; done: boolean; error: string | null };
+export type DetailsTab = "about" | "members" | "pins" | "files" | "settings";
+export type Panel = { kind: "details"; tab: DetailsTab } | { kind: "profile"; id: string };
 export type Dialog =
-  | { kind: "switcher" | "direct" | "shortcuts" | "browse" }
-  | { kind: "create"; name?: string }
+  | { kind: "switcher"; people?: boolean }
+  | { kind: "direct" | "shortcuts" | "status" }
+  | { kind: "create"; name?: string; section?: number }
   | { kind: "add"; conversation: number }
-  | { kind: "confirm"; text: string; action: string; run: () => Promise<void> };
+  | { kind: "forward"; message: Message }
+  | { kind: "remind"; message: number }
+  | { kind: "section"; id?: number; name?: string; move?: number }
+  | { kind: "edit-channel"; conversation: number; field: "name" | "topic" | "about" }
+  | { kind: "lightbox"; files: FileInfo[]; at: number }
+  | { kind: "confirm"; text: string; action: string; danger?: boolean; run: () => Promise<void> };
 type Connection = "online" | "offline" | "access_removed" | "signed_out";
+export type Group = { id: string; name: string; size: number };
 
 export type ViewState = {
   me: Me;
@@ -36,52 +55,71 @@ export type ViewState = {
   people: Record<string, Person>;
   drafts: Record<string, string>;
   threadsUnread: number;
+  laterCount: number;
+  reactionsUnread: number;
+  activitySeen: string;
+  sections: Section[];
   route: Route;
   // on a phone, the pane in front
-  pane: "list" | "main" | "thread";
+  pane: "list" | "main" | "thread" | "panel";
   page: PageState | null;
   thread: ThreadState | null;
+  panel: Panel | null;
   details: Details | null;
-  detailsOpen: boolean;
   pinned: Message[] | null;
+  files: SharedFile[] | null;
+  // who is present: away (true) or active (false); absent, not in Chat
   away: Record<string, boolean>;
   typing: { conversation: number; thread: number | null; member: string; until: number }[];
   connection: Connection;
   missing: boolean;
   list: ListState | null;
   search: SearchState | null;
+  browse: Conversation[] | null;
+  directory: { q: string; people: Person[]; next: string | null; loading: boolean } | null;
+  groups: Group[] | null;
+  // messages linked to in messages, as the member may read them (null: not)
+  unfurls: Record<number, Message | null>;
   dialog: Dialog | null;
   toast: { text: string; id: number } | null;
   editing: number | null;
 };
 
 export const draftKey = (conversation: number, thread: number | null) => `${conversation}:${thread ?? 0}`;
+const emptyList = (view: ListView, tab: string): ListState => ({ view, tab, messages: [], threads: [], activity: [], later: [], more: false, loading: true });
+export const defaultTab: Record<ListView, string> = { threads: "", activity: "all", later: "progress", drafts: "drafts" };
 
-function first(initial: Initial): ViewState {
+function first(initial: Initial, wide: boolean): ViewState {
   const s = initial.state;
   const route = initial.route;
   return {
-    me: s.me, organization: s.organization, now: s.now, locked: s.locked,
+    me: s.me, organization: s.organization, now: new Date().toISOString(), locked: s.locked,
     conversations: s.conversations, viewing: initial.conversation,
     people: Object.fromEntries(s.people.map(p => [p.id, p])),
     drafts: Object.fromEntries(s.drafts.map(d => [draftKey(d.conversation, d.thread), d.text])),
-    threadsUnread: s.threadsUnread, route,
-    pane: initial.home ? "list" : route.view === "conversation" && route.thread ? "thread" : "main",
+    threadsUnread: s.threadsUnread, laterCount: s.laterCount, reactionsUnread: s.reactionsUnread, activitySeen: s.activitySeen, sections: s.sections,
+    route,
+    pane: initial.home && !wide ? "list" : route.view === "conversation" && route.thread ? "thread" : "main",
     page: initial.page && initial.conversation ? { conversation: initial.conversation.id, ...initial.page, loading: false, newLine: newLineOf(initial.conversation), focus: route.view === "conversation" ? route.message : null } : null,
     thread: initial.thread ? { ...initial.thread, loading: false } : null,
-    details: null, detailsOpen: false, pinned: null,
+    panel: null, details: null, pinned: null, files: null,
     away: {}, typing: [], connection: "online", missing: initial.missing,
-    list: null, search: route.view === "search" ? { q: route.q, messages: [], cursor: null, through: null, loading: route.q !== "", done: false, error: null } : null,
+    list: route.view === "threads" || route.view === "activity" || route.view === "later" || route.view === "drafts" ? emptyList(route.view, defaultTab[route.view]) : null,
+    search: route.view === "search" ? { q: route.q, messages: [], cursor: null, through: null, loading: route.q !== "", done: false, error: null } : null,
+    browse: null, directory: null, groups: null, unfurls: {},
     dialog: null, toast: null, editing: null,
   };
 }
 
 const newLineOf = (c: Conversation) => (c.unread > 0 ? c.lastRead : null);
+const isWide = () => typeof window !== "undefined" && window.innerWidth >= 768;
+// A message the conversation's page shows: top-level, or a reply also sent.
+const inPage = (m: Message, conversation: number) => m.conversation === conversation && (m.thread === null || m.alsoChannel);
 
 export type Store = ReturnType<typeof createStore>;
 
 export function createStore(initial: Initial) {
-  let state = first(initial);
+  let state = first(initial, isWide());
   const listeners = new Set<() => void>();
   const set = (change: Partial<ViewState> | ((s: ViewState) => Partial<ViewState>)) => {
     const before = state;
@@ -112,22 +150,21 @@ export function createStore(initial: Initial) {
   const toast = (text: string) => {
     const id = ++toastId;
     set({ toast: { text, id } });
-    setTimeout(() => { if (state.toast?.id === id) set({ toast: null }); }, 5000);
+    setTimeout(() => { if (state.toast?.id === id) set({ toast: null }); }, 4000);
   };
-  // fail says what went wrong in words the page knows (words.failed by
-  // default), never a code.
-  let failWords = { failed: "", locked: "" };
+  // fail says what went wrong in words the page knows, never a code.
+  let failWords: Record<string, string> = { failed: "" };
   const fail = (error: unknown) => {
     if (error instanceof ApiError && error.code === "locked") set({ locked: true });
-    else toast(failWords.failed);
+    else toast((error instanceof ApiError ? failWords[error.code] : undefined) ?? failWords["failed"]!);
   };
 
   // People: named by the Chest, asked for as the page meets ids; what
   // shows a message waits for its names, so that nobody is shown nameless.
   const asking = new Map<string, Promise<void>>();
-  const known = async (ids: Iterable<string>): Promise<void> => {
+  const known = async (ids: Iterable<string>, again = false): Promise<void> => {
     const wanted = [...new Set(ids)].filter(Boolean);
-    const missing = wanted.filter(id => !state.people[id] && !asking.has(id));
+    const missing = wanted.filter(id => (again || !state.people[id]) && !asking.has(id));
     for (let i = 0; i < missing.length; i += 200) {
       const batch = missing.slice(i, i + 200);
       const done = get<Person[]>(`/people?ids=${batch.join(",")}`)
@@ -138,7 +175,7 @@ export function createStore(initial: Initial) {
     await Promise.all(wanted.map(id => asking.get(id)));
   };
   const ensurePeople = (ids: Iterable<string>) => void known(ids);
-  const peopleOf = (messages: Message[]) => messages.flatMap(m => [m.author, ...m.repliers, ...(m.meta?.members ?? []), ...m.reactions.flatMap(r => r.members)]);
+  const peopleOf = (messages: Message[]) => messages.flatMap(m => [m.author, ...m.repliers, ...(m.meta?.members ?? []), ...m.reactions.flatMap(r => r.members), ...(m.root ? [m.root.author] : [])]);
 
   // The messages a page was told of live, fetched in one call per frame.
   let fetching = new Set<number>(), fetchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -166,20 +203,24 @@ export function createStore(initial: Initial) {
     if (!messages.length) return;
     ensurePeople(peopleOf(messages));
     set(s => {
-      let page = s.page, thread = s.thread;
+      let page = s.page, thread = s.thread, list = s.list;
       for (const m of messages) {
-        if (page && m.conversation === page.conversation && m.thread === null) {
+        if (page && inPage(m, page.conversation)) {
           const at = page.messages.findIndex(x => x.id === m.id);
           if (at >= 0) page = { ...page, messages: page.messages.map(x => (x.id === m.id ? m : x)) };
           else if (!page.after && (!page.before || m.id > (page.messages.find(x => x.id > 0)?.id ?? 0))) page = { ...page, messages: [...page.messages, m].sort(byId) };
+        } else if (page && m.conversation === page.conversation && m.thread !== null) {
+          // A root's summary moved: its replies are counted by the root's row.
+          page = { ...page, messages: page.messages.map(x => (x.id === m.id ? m : x)) };
         }
-        if (thread && (m.id === thread.root.id)) thread = { ...thread, root: m };
+        if (thread && m.id === thread.root.id) thread = { ...thread, root: m };
         else if (thread && m.thread === thread.root.id) {
           const at = thread.replies.findIndex(x => x.id === m.id);
           thread = { ...thread, replies: at >= 0 ? thread.replies.map(x => (x.id === m.id ? m : x)) : [...thread.replies, m].sort(byId) };
         }
+        if (list) list = { ...list, messages: list.messages.map(x => (x.id === m.id ? m : x)) };
       }
-      return { page, thread };
+      return { page, thread, list };
     });
   };
   const dropMessage = (id: number) => set(s => ({
@@ -190,7 +231,15 @@ export function createStore(initial: Initial) {
   const updateMessage = (id: number, change: (m: Shown) => Shown) => set(s => ({
     page: s.page ? { ...s.page, messages: s.page.messages.map(m => (m.id === id ? change(m) : m)) } : null,
     thread: s.thread ? { ...s.thread, root: s.thread.root.id === id ? change(s.thread.root) : s.thread.root, replies: s.thread.replies.map(m => (m.id === id ? change(m) : m)) } : null,
-    list: s.list ? { ...s.list, messages: s.list.messages.map(m => (m.id === id ? change(m) as Message : m)) } : null,
+    list: s.list ? {
+      ...s.list,
+      messages: s.list.messages.map(m => (m.id === id ? change(m) as Message : m)),
+      later: s.list.later.map(l => (l.message.id === id ? { ...l, message: change(l.message) as Message } : l)),
+      activity: s.list.activity.map(x => (x.message.id === id ? { ...x, message: change(x.message) as Message } : x)),
+      threads: s.list.threads.map(t => ({ ...t, root: t.root.id === id ? change(t.root) as Message : t.root, latest: t.latest.map(m => (m.id === id ? change(m) as Message : m)) })),
+    } : null,
+    search: s.search ? { ...s.search, messages: s.search.messages.map(m => (m.id === id ? change(m) as Message : m)) } : null,
+    pinned: s.pinned?.map(m => (m.id === id ? change(m) as Message : m)) ?? null,
   }));
   const reactLocally = (id: number, emoji: string, member: string, on: boolean) => updateMessage(id, m => {
     const has = m.reactions.find(r => r.emoji === emoji);
@@ -211,9 +260,15 @@ export function createStore(initial: Initial) {
     try {
       const sidebar = await get<Sidebar>("/sidebar");
       set(s => {
-        const viewing = s.viewing ? sidebar.conversations.find(c => c.id === s.viewing!.id) ?? { ...s.viewing, joined: false } : null;
-        const lost = s.viewing && s.viewing.kind !== "public" && !sidebar.conversations.some(c => c.id === s.viewing!.id);
-        return { conversations: sidebar.conversations, people: { ...s.people, ...Object.fromEntries(sidebar.people.map(p => [p.id, p])) }, threadsUnread: sidebar.threadsUnread, viewing: lost ? null : viewing, missing: s.missing || !!lost };
+        const fresh = s.viewing ? sidebar.conversations.find(c => c.id === s.viewing!.id) : undefined;
+        // The sidebar lists no topic: the one shown keeps it.
+        const viewing = s.viewing ? fresh ? { ...fresh, topic: s.viewing.topic } : { ...s.viewing, joined: false } : null;
+        const lost = s.viewing && s.viewing.kind !== "public" && !fresh;
+        return {
+          conversations: sidebar.conversations, people: { ...s.people, ...Object.fromEntries(sidebar.people.filter(p => !s.people[p.id]?.mood).map(p => [p.id, p])) },
+          threadsUnread: sidebar.threadsUnread, laterCount: sidebar.laterCount, reactionsUnread: sidebar.reactionsUnread, sections: sidebar.sections,
+          viewing: lost ? null : viewing, missing: s.missing || !!lost,
+        };
       });
     } catch { /* the next event tries again */ }
   };
@@ -243,7 +298,9 @@ export function createStore(initial: Initial) {
     const num = (v: unknown) => (typeof v === "number" ? v : null);
     const reaction = (on: boolean) => (p: unknown) => {
       const r = row(p);
-      if (!shownHere(id) || typeof r["message_id"] !== "number" || typeof r["emoji"] !== "string" || typeof r["member_id"] !== "string") return;
+      if (typeof r["message_id"] !== "number" || typeof r["emoji"] !== "string" || typeof r["member_id"] !== "string") return;
+      if (on && r["member_id"] !== state.me.id) laterSidebar();
+      if (!shownHere(id) && state.thread?.root.conversation !== id) return;
       ensurePeople([r["member_id"]]);
       reactLocally(r["message_id"], r["emoji"], r["member_id"], on);
     };
@@ -253,13 +310,13 @@ export function createStore(initial: Initial) {
         const r = row(p), m = num(r["id"]);
         if (m === null) return;
         if (r["kind"] === "message") counted(id, m, r);
-        if (shownHere(id)) queueFetch(m);
+        if (shownHere(id) || state.thread?.root.conversation === id) queueFetch(m);
       }),
-      channel.on("messages.update", p => { const m = num(row(p)["id"]); if (m !== null && shownHere(id)) queueFetch(m); }),
+      channel.on("messages.update", p => { const m = num(row(p)["id"]); if (m !== null && (shownHere(id) || state.thread?.root.conversation === id)) queueFetch(m); }),
       channel.on("messages.delete", p => {
         const m = num(row(p)["id"]);
         if (m === null) return;
-        if (shownHere(id)) dropMessage(m);
+        dropMessage(m);
         laterSidebar();
       }),
       channel.on("reactions.insert", reaction(true)),
@@ -294,9 +351,10 @@ export function createStore(initial: Initial) {
   // counted moves a conversation's counts for a message written there.
   const counted = (id: number, m: number, r: Record<string, unknown>) => {
     const mine = r["author"] === state.me.id;
-    const top = r["thread_id"] === null;
+    const top = r["thread_id"] === null || r["also_channel"] === true;
     const mentions = Array.isArray(r["mentions"]) ? r["mentions"] as unknown[] : [];
-    const named = !mine && (mentions.includes(state.me.id) || r["mention_all"] === true);
+    const conversation = state.conversations.find(c => c.id === id);
+    const named = !mine && (mentions.includes(state.me.id) || (r["mention_all"] === true && !conversation?.muted));
     updateConversation(id, c => {
       if (!top) return named ? { ...c, mentions: c.mentions + 1 } : c;
       const at = typeof r["created_at"] === "string" ? r["created_at"] : new Date().toISOString();
@@ -305,7 +363,7 @@ export function createStore(initial: Initial) {
       if (m <= c.lastRead) return { ...c, ...latest };
       return { ...c, ...latest, unread: Math.min(c.unread + 1, 100), mentions: c.mentions + (named ? 1 : 0) };
     });
-    if (state.list?.view === "mentions" && named) void loadList("mentions");
+    if (state.list?.view === "activity" && named) void loadList("activity", state.list.tab);
   };
 
   // catchUp sets right what live events may have missed (they come at
@@ -315,7 +373,6 @@ export function createStore(initial: Initial) {
   const catchUp = async (id: number) => {
     const page = state.page;
     if (!page || page.conversation !== id) return;
-    // A page being loaded: what came meanwhile is fetched once it is in.
     if (page.loading) { catchUpAfterLoad = true; return; }
     if (!page.after) {
       const newest = [...page.messages].reverse().find(m => m.id > 0)?.id;
@@ -332,8 +389,7 @@ export function createStore(initial: Initial) {
           }
         } catch { /* the next join tries again */ }
       }
-    }
-    else {
+    } else {
       const shown = page.messages.filter(m => m.id > 0).map(m => m.id);
       try { if (shown.length) merge(await get<Message[]>(`/messages?ids=${shown.slice(-200).join(",")}`)); } catch { /* the next join tries again */ }
     }
@@ -376,7 +432,7 @@ export function createStore(initial: Initial) {
     if (event === "thread") {
       const t = payload as ThreadEvent;
       if (t.a !== state.me.id) laterSidebar();
-      if (state.list?.view === "threads") void loadList("threads");
+      if (state.list?.view === "threads") void loadList("threads", "");
     } else if (event === "read") {
       const r = payload as ReadEvent;
       if (r.t !== null) return void refreshSidebar();
@@ -387,26 +443,35 @@ export function createStore(initial: Initial) {
   };
 
   const visible = () => typeof document !== "undefined" && document.visibilityState === "visible";
-  // laterSidebar asks the sidebar again once things settle: the threads'
-  // count is the tool's to say.
+  // laterSidebar asks the sidebar again once things settle: the views'
+  // counts are the tool's to say.
   let sidebarTimer: ReturnType<typeof setTimeout> | undefined;
   const laterSidebar = () => {
     clearTimeout(sidebarTimer);
     sidebarTimer = setTimeout(() => void refreshSidebar(), 400);
   };
 
+  // Presence: away when the page is hidden or the member set it by hand;
+  // the version of their status, for others to ask again when it moves.
+  const myMood = (): Mood | undefined => state.people[state.me.id]?.mood;
+  const track = () => everyone?.presence.track({ away: !visible() || myMood()?.away === true, s: myMood()?.updatedAt ?? "" });
+
   // start connects the page once it runs in a browser.
-  const start = (words: { failed: string; locked: string }) => {
+  const start = (words: Record<string, string>) => {
     failWords = words;
     live = connect();
     everyone = live.channel("everyone");
-    const track = () => everyone?.presence.track({ away: !visible() });
     track();
     document.addEventListener("visibilitychange", () => {
       track();
-      if (visible()) maybeRead();
+      if (visible()) void maybeRead();
     });
-    everyone.presence.on(list => set({ away: Object.fromEntries(list.map(p => [p.id, p.state["away"] === true])) }));
+    everyone.presence.on(list => {
+      set({ away: Object.fromEntries(list.map(p => [p.id, p.state["away"] === true])) });
+      // Someone's status moved: their mood is asked again.
+      const moved = list.filter(p => p.id !== state.me.id && typeof p.state["s"] === "string" && p.state["s"] !== (state.people[p.id]?.mood?.updatedAt ?? "")).map(p => p.id);
+      if (moved.length) void known(moved, true);
+    });
     let lost = false;
     live.on("status", connected => {
       set({ connection: connected ? "online" : "offline" });
@@ -424,9 +489,17 @@ export function createStore(initial: Initial) {
       const now = Date.now();
       if (state.typing.some(t => t.until <= now)) set(s => ({ typing: s.typing.filter(t => t.until > now) }));
     }, 1000);
+    // The day changes, statuses expire: "Today" and the moods follow.
+    setInterval(() => set({ now: new Date().toISOString() }), 60_000);
     ensurePeople([...peopleOf(state.page?.messages ?? []), ...(state.thread ? peopleOf([state.thread.root, ...state.thread.replies]) : [])]);
-    if (state.route.view === "search" && state.search?.q) void search(state.search.q);
-    if (state.route.view !== "conversation" && state.route.view !== "search" && state.route.view !== "browse") void loadList(state.route.view);
+    // The member's own mood is wanted for presence.
+    if (!myMood()) void known([state.me.id], true).then(track);
+    const r = state.route;
+    if (r.view === "search" && state.search?.q) void search(state.search.q);
+    if (r.view === "threads" || r.view === "activity" || r.view === "later" || r.view === "drafts") void loadList(r.view, defaultTab[r.view]);
+    if (r.view === "browse") void loadBrowse();
+    if (r.view === "people") void loadDirectory("");
+    if (state.viewing && state.viewing.topic === undefined) void get<Conversation>(`/conversations/${state.viewing.id}`).then(c => updateConversation(c.id, x => ({ ...x, topic: c.topic ?? null })), () => undefined);
   };
 
   // go opens a route: the conversation, thread, list or search it names.
@@ -442,14 +515,18 @@ export function createStore(initial: Initial) {
     if (route.view === "conversation") {
       const sameConversation = before.view === "conversation" && before.id === route.id && state.page?.conversation === route.id && !state.missing;
       if (!sameConversation) {
-        const known = state.conversations.find(c => c.id === route.id) ?? null;
-        set({ viewing: known, page: known ? { conversation: route.id, messages: [], before: false, after: false, loading: true, newLine: newLineOf(known), focus: route.message } : null, missing: false, details: null, pinned: null, thread: null });
+        const listed = state.conversations.find(c => c.id === route.id) ?? null;
+        const keepPanel = state.panel?.kind === "details" ? state.panel : null;
+        set({ viewing: listed, page: listed ? { conversation: route.id, messages: [], before: false, after: false, loading: true, newLine: newLineOf(listed), focus: route.message } : null, missing: false, details: null, pinned: null, files: null, thread: null, panel: route.thread ? null : keepPanel });
         try {
-          const viewing = known ?? await get<Conversation>(`/conversations/${route.id}`);
-          if (!known) set({ viewing });
+          // The conversation as it is now (its topic), and its page.
+          const asked = get<Conversation>(`/conversations/${route.id}`);
+          if (!listed) set({ viewing: await asked, page: { conversation: route.id, messages: [], before: false, after: false, loading: true, newLine: null, focus: route.message } });
           await reloadPage(route.id, route.message ? { around: route.message } : {});
-          if (state.page) set(s => ({ page: s.page ? { ...s.page, newLine: newLineOf(viewing) } : null }));
-          if (state.detailsOpen) void loadDetails(route.id);
+          const viewing = await asked;
+          set(s => (s.viewing?.id === route.id ? { viewing: { ...s.viewing, topic: viewing.topic ?? null } } : {}));
+          if (state.page) set(s => ({ page: s.page ? { ...s.page, newLine: s.viewing ? newLineOf(s.viewing) : null } : null }));
+          if (state.panel?.kind === "details") void loadDetails(route.id);
         } catch (error) {
           if (error instanceof ApiError && error.status === 404) set({ missing: true, viewing: null, page: null });
           else fail(error);
@@ -459,38 +536,74 @@ export function createStore(initial: Initial) {
         else set(s => ({ page: s.page ? { ...s.page, focus: route.message } : null }));
       }
       if (route.thread && state.thread?.root.id !== route.thread) {
-        set({ thread: null });
+        set({ thread: null, panel: null });
         await reloadThread(route.thread);
       } else if (!route.thread) set({ thread: null });
     } else {
-      set({ viewing: null, page: null, thread: null, missing: false });
+      set({ viewing: null, page: null, thread: null, missing: false, panel: null });
       if (route.view === "search") {
         if (route.q) void search(route.q);
         else set({ search: { q: "", messages: [], cursor: null, through: null, loading: false, done: false, error: null } });
-      } else if (route.view !== "browse") void loadList(route.view);
+      } else if (route.view === "browse") void loadBrowse();
+      else if (route.view === "people") void loadDirectory("");
+      else void loadList(route.view, state.list?.view === route.view ? state.list.tab : defaultTab[route.view]);
     }
   };
 
-  const loadList = async (view: ListView, more = false) => {
-    const current = state.list?.view === view ? state.list : null;
-    set({ list: { view, messages: more ? current?.messages ?? [] : current?.messages ?? [], threads: more ? current?.threads ?? [] : current?.threads ?? [], more: current?.more ?? false, loading: true } });
+  const loadList = async (view: ListView, tab: string, more = false) => {
+    const current = state.list?.view === view && state.list.tab === tab ? state.list : null;
+    set({ list: { ...(current ?? emptyList(view, tab)), loading: true } });
+    const keep = (change: Partial<ListState>) => set(s => (s.list?.view === view && s.list.tab === tab ? { list: { ...s.list, ...change, loading: false } } : {}));
     try {
       if (view === "threads") {
-        const cursor = more ? state.list?.threads.at(-1)?.root.id : undefined;
+        const cursor = more ? current?.threads.at(-1)?.root.id : undefined;
         const threads = await get<ThreadSummary[]>(`/threads${cursor ? `?before=${cursor}` : ""}`);
         await known(peopleOf(threads.flatMap(t => [t.root, ...t.latest])));
-        set(s => ({ list: { view, messages: [], threads: more ? [...(s.list?.threads ?? []), ...threads] : threads, more: threads.length === 20, loading: false } }));
-      } else if (view === "drafts") {
-        const drafts = await get<{ conversation: number; thread: number | null; text: string }[]>("/drafts");
-        set({ drafts: Object.fromEntries(drafts.map(d => [draftKey(d.conversation, d.thread), d.text])), list: { view, messages: [], threads: [], more: false, loading: false } });
-      } else {
-        const last = more ? state.list?.messages.at(-1) : undefined;
-        const messages = await get<Message[]>(`/${view}${last ? `?before=${last.id}` : ""}`);
+        keep({ threads: more ? [...(current?.threads ?? []), ...threads] : threads, more: threads.length === 20 });
+      } else if (view === "activity") {
+        const cursor = more ? current?.activity.at(-1)?.at : undefined;
+        const items = await get<ActivityItem[]>(`/activity${cursor ? `?before=${encodeURIComponent(cursor)}` : ""}`);
+        await known([...peopleOf(items.map(i => i.message)), ...items.flatMap(i => (i.kind === "reaction" ? [i.member] : []))]);
+        keep({ activity: more ? [...(current?.activity ?? []), ...items] : items, more: items.length === 30 });
+      } else if (view === "later") {
+        const offset = more ? current?.later.length ?? 0 : 0;
+        const items = await get<LaterItem[]>(`/later?${tab === "done" ? "done&" : ""}offset=${offset}`);
+        await known(peopleOf(items.map(i => i.message)));
+        keep({ later: more ? [...(current?.later ?? []), ...items] : items, more: items.length === 30 });
+      } else if (tab === "sent") {
+        const last = more ? current?.messages.at(-1) : undefined;
+        const messages = await get<Message[]>(`/sent${last ? `?before=${last.id}` : ""}`);
         await known(peopleOf(messages));
-        set(s => ({ list: { view, messages: more ? [...(s.list?.messages ?? []), ...messages] : messages, threads: [], more: messages.length === 30, loading: false } }));
+        keep({ messages: more ? [...(current?.messages ?? []), ...messages] : messages, more: messages.length === 30 });
+      } else {
+        const drafts = await get<{ conversation: number; thread: number | null; text: string }[]>("/drafts");
+        set({ drafts: Object.fromEntries(drafts.map(d => [draftKey(d.conversation, d.thread), d.text])) });
+        keep({ more: false });
       }
     } catch (error) {
       set(s => ({ list: s.list ? { ...s.list, loading: false } : null }));
+      fail(error);
+    }
+  };
+
+  const loadBrowse = async () => {
+    try {
+      const list = await get<Conversation[]>("/conversations");
+      set({ browse: list });
+    } catch (error) { fail(error); }
+  };
+
+  let directorySeq = 0;
+  const loadDirectory = async (q: string, more = false) => {
+    const seq = ++directorySeq;
+    const current = more ? state.directory : null;
+    set({ directory: { q, people: current?.people ?? (state.directory?.q === q ? state.directory.people : []), next: current?.next ?? null, loading: true } });
+    try {
+      const page = await get<{ people: Person[]; next: string | null }>(`/directory?q=${encodeURIComponent(q)}${current?.next ? `&after=${encodeURIComponent(current.next)}` : ""}`);
+      if (seq !== directorySeq) return;
+      set(s => ({ people: { ...s.people, ...Object.fromEntries(page.people.map(p => [p.id, p])) }, directory: { q, people: [...(current?.people ?? []), ...page.people], next: page.next, loading: false } }));
+    } catch (error) {
+      set(s => ({ directory: s.directory ? { ...s.directory, loading: false } : null }));
       fail(error);
     }
   };
@@ -511,10 +624,17 @@ export function createStore(initial: Initial) {
     try {
       const [details, pinned] = await Promise.all([get<Details>(`/conversations/${id}/details`), get<Message[]>(`/conversations/${id}/pinned`)]);
       await known([...details.members, ...peopleOf(pinned)]);
-      set(s => (s.viewing?.id === id ? { details, pinned } : {}));
+      set(s => (s.viewing?.id === id ? { details, pinned, viewing: { ...s.viewing, topic: details.topic } } : {}));
     } catch (error) {
       fail(error);
     }
+  };
+  const loadFiles = async (id: number) => {
+    try {
+      const files = await get<SharedFile[]>(`/conversations/${id}/files`);
+      await known(files.map(f => f.author));
+      set(s => (s.viewing?.id === id ? { files } : {}));
+    } catch (error) { fail(error); }
   };
 
   // maybeRead marks what the member sees as read: the conversation once its
@@ -527,13 +647,13 @@ export function createStore(initial: Initial) {
       const last = [...page.messages].reverse().find(m => m.id > 0);
       if (last && (last.id > viewing.lastRead || viewing.unread > 0 || viewing.mentions > 0)) {
         reading = true;
-        updateConversation(viewing.id, c => ({ ...c, lastRead: last.id, unread: 0, mentions: 0 }));
+        updateConversation(viewing.id, c => ({ ...c, lastRead: Math.max(last.id, c.lastRead), unread: 0, mentions: 0 }));
         try { await put(`/conversations/${viewing.id}/read`, { message: last.id }); } catch { /* read again later */ }
         reading = false;
       }
     }
     const thread = state.thread;
-    if (thread && (state.pane === "thread" || typeof window === "undefined" || window.innerWidth >= 768)) {
+    if (thread && (state.pane === "thread" || isWide())) {
       const last = thread.replies.filter(m => m.id > 0).at(-1);
       if (last && last.id > thread.lastRead && thread.following) {
         set(s => ({ thread: s.thread ? { ...s.thread, lastRead: last.id } : null }));
@@ -543,29 +663,64 @@ export function createStore(initial: Initial) {
     }
   };
 
+  // Links to messages in messages: asked for in one call per frame.
+  let unfurling = new Set<number>(), unfurlTimer: ReturnType<typeof setTimeout> | undefined;
+  const unfurl = (id: number) => {
+    if (id in state.unfurls || unfurling.has(id)) return;
+    unfurling.add(id);
+    unfurlTimer ??= setTimeout(async () => {
+      const ids = [...unfurling];
+      unfurling = new Set();
+      unfurlTimer = undefined;
+      try {
+        const found = await get<Message[]>(`/messages?ids=${ids.join(",")}`);
+        await known(peopleOf(found));
+        set(s => ({ unfurls: { ...s.unfurls, ...Object.fromEntries(ids.map(id => [id, found.find(m => m.id === id) ?? null])) } }));
+      } catch { /* shown as links */ }
+    }, 30);
+  };
+
+  const removeFromLists = (id: number) => set(s => ({ list: s.list ? { ...s.list, later: s.list.later.filter(l => l.message.id !== id) } : null }));
+
   const actions = {
-    start, go, merge, refreshSidebar, loadList, search, loadDetails, ensurePeople, toast, fail,
+    start, go, merge, refreshSidebar, loadList, search, loadDetails, loadFiles, loadBrowse, loadDirectory, ensurePeople, toast, fail, unfurl,
     setAtBottom(value: boolean) {
       atBottom = value;
       if (value) void maybeRead();
     },
     maybeRead,
     // markRead marks the conversation shown read, as the member asks (Esc).
-    async markRead() {
-      const viewing = state.viewing;
-      if (!viewing?.joined || !viewing.lastMessageId) return;
+    async markRead(id?: number) {
+      const c = id === undefined ? state.viewing : state.conversations.find(x => x.id === id);
+      if (!c?.joined || !c.lastMessageId) return;
+      if (c.id === state.viewing?.id) heldUnread = null;
+      updateConversation(c.id, x => ({ ...x, lastRead: x.lastMessageId, unread: 0, mentions: 0 }));
+      if (c.id === state.viewing?.id) set(s => ({ page: s.page ? { ...s.page, newLine: null } : null }));
+      try { await put(`/conversations/${c.id}/read`, { message: c.lastMessageId }); } catch { /* read again later */ }
+    },
+    // readAll marks every conversation read (Shift-Esc).
+    async readAll() {
       heldUnread = null;
-      updateConversation(viewing.id, c => ({ ...c, lastRead: c.lastMessageId, unread: 0, mentions: 0 }));
-      set(s => ({ page: s.page ? { ...s.page, newLine: null } : null }));
-      try { await put(`/conversations/${viewing.id}/read`, { message: viewing.lastMessageId }); } catch { /* read again later */ }
+      set(s => ({ conversations: s.conversations.map(c => ({ ...c, lastRead: c.lastMessageId, unread: 0, mentions: 0 })), page: s.page ? { ...s.page, newLine: null } : null }));
+      try { await put("/read", {}); } catch (error) { fail(error); }
+      laterSidebar();
     },
     setPane(pane: ViewState["pane"]) { set({ pane }); },
     openDialog(dialog: Dialog | null) { set({ dialog }); },
     setEditing(id: number | null) { set({ editing: id }); },
-    toggleDetails(open?: boolean) {
-      const next = open ?? !state.detailsOpen;
-      set({ detailsOpen: next });
-      if (next && state.viewing) void loadDetails(state.viewing.id);
+    // The right panel: a conversation's details (a tab of them), a profile.
+    openPanel(panel: Panel | null) {
+      set(s => ({ panel, pane: panel ? "panel" : s.pane === "panel" ? "main" : s.pane, thread: panel ? null : s.thread }));
+      if (panel && state.route.view === "conversation" && state.route.thread) {
+        const r = state.route;
+        if (typeof history !== "undefined") history.replaceState(null, "", pathOf({ ...r, thread: null }));
+        set({ route: { ...r, thread: null } });
+      }
+      if (panel?.kind === "details" && state.viewing) {
+        if (!state.details || state.details.id !== state.viewing.id) void loadDetails(state.viewing.id);
+        if (panel.tab === "files") void loadFiles(state.viewing.id);
+      }
+      if (panel?.kind === "profile") void known([panel.id], true);
     },
     async loadOlder() {
       const page = state.page;
@@ -613,16 +768,19 @@ export function createStore(initial: Initial) {
       }
     },
     async jumpToLatest() {
-      if (state.viewing) await reloadPage(state.viewing.id);
+      if (state.viewing) {
+        set(s => ({ page: s.page ? { ...s.page, focus: null } : null }));
+        await reloadPage(state.viewing.id);
+      }
     },
 
     // send: the message shows at once, then as the tool kept it.
-    async send(conversation: number, thread: number | null, text: string, files: Outgoing[]) {
+    async send(conversation: number, thread: number | null, text: string, files: Outgoing[], alsoChannel = false) {
       const key = `p${Date.now()}${Math.random()}`;
       const draft: Shown = {
         id: -Date.now(), conversation, thread, author: state.me.id, kind: "message", text, meta: null, mentions: [], mentionAll: false,
         createdAt: new Date().toISOString(), editedAt: null, deleted: false, pinned: false, replyCount: 0, lastReplyAt: null, repliers: [],
-        reactions: [], files: files.map(f => f.info), saved: false, pending: "sending", key, outgoing: files,
+        reactions: [], files: files.map(f => f.info), saved: false, alsoChannel, root: null, groups: [], pending: "sending", key, outgoing: files,
       };
       const place = (m: Shown | null) => set(s => {
         const swap = (list: Shown[]) => {
@@ -630,7 +788,7 @@ export function createStore(initial: Initial) {
           return m && !without.some(x => x.id === m.id) ? [...without, m].sort(byId) : without;
         };
         return {
-          page: s.page && thread === null && s.page.conversation === conversation ? { ...s.page, messages: swap(s.page.messages) } : s.page,
+          page: s.page && (thread === null || alsoChannel) && s.page.conversation === conversation ? { ...s.page, messages: swap(s.page.messages) } : s.page,
           thread: s.thread && thread === s.thread.root.id ? { ...s.thread, replies: swap(s.thread.replies) } : s.thread,
         };
       });
@@ -642,11 +800,11 @@ export function createStore(initial: Initial) {
       set(s => ({ drafts: Object.fromEntries(Object.entries(s.drafts).filter(([k]) => k !== draftKey(conversation, thread))) }));
       try {
         await draftRequests.get(draftKey(conversation, thread));
-        const sent = await post<Message>(`/conversations/${conversation}/messages`, { text, thread, files: files.map(f => ({ object: f.object, name: f.name })) });
+        const sent = await post<Message>(`/conversations/${conversation}/messages`, { text, thread, alsoChannel, files: files.map(f => ({ object: f.object, name: f.name })) });
         place(sent);
         // Writing in a thread follows it.
         if (thread !== null) set(st => ({ thread: st.thread?.root.id === thread ? { ...st.thread, following: true, lastRead: Math.max(st.thread.lastRead, sent.id) } : st.thread }));
-        if (thread === null) updateConversation(conversation, c => ({ ...c, lastRead: sent.id, lastMessageId: sent.id, lastMessageAt: sent.createdAt, unread: 0, mentions: 0 }));
+        if (thread === null || alsoChannel) updateConversation(conversation, c => ({ ...c, lastRead: sent.id, lastMessageId: sent.id, lastMessageAt: sent.createdAt, unread: 0, mentions: 0 }));
         return true;
       } catch (error) {
         place({ ...draft, pending: "failed" });
@@ -659,7 +817,7 @@ export function createStore(initial: Initial) {
         page: s.page ? { ...s.page, messages: s.page.messages.filter(x => x.key !== m.key) } : null,
         thread: s.thread ? { ...s.thread, replies: s.thread.replies.filter(x => x.key !== m.key) } : null,
       }));
-      await actions.send(m.conversation, m.thread, m.text ?? "", m.outgoing ?? []);
+      await actions.send(m.conversation, m.thread, m.text ?? "", m.outgoing ?? [], m.alsoChannel);
     },
     discard(m: Shown) {
       set(s => ({
@@ -676,13 +834,14 @@ export function createStore(initial: Initial) {
     async remove(id: number) {
       try {
         await del(`/messages/${id}`);
-        const shown = state.page?.messages.find(m => m.id === id) ?? state.thread?.replies.find(m => m.id === id);
+        const shown = state.page?.messages.find(m => m.id === id) ?? state.thread?.replies.find(m => m.id === id) ?? (state.thread?.root.id === id ? state.thread.root : undefined);
         if (shown && shown.thread === null && shown.replyCount > 0) updateMessage(id, m => ({ ...m, deleted: true, text: "", files: [], reactions: [] }));
         else dropMessage(id);
       } catch (error) { fail(error); }
     },
     async react(id: number, emoji: string, on: boolean) {
       reactLocally(id, emoji, state.me.id, on);
+      if (on) rememberEmoji(emoji);
       try { await put(`/messages/${id}/reactions`, { emoji, on }); } catch (error) {
         reactLocally(id, emoji, state.me.id, !on);
         fail(error);
@@ -692,25 +851,28 @@ export function createStore(initial: Initial) {
       updateMessage(id, m => ({ ...m, pinned: on }));
       try {
         await put(`/messages/${id}/pin`, { on });
-        if (state.detailsOpen && state.viewing) void loadDetails(state.viewing.id);
+        if (state.panel?.kind === "details" && state.viewing) void loadDetails(state.viewing.id);
       } catch (error) {
         updateMessage(id, m => ({ ...m, pinned: !on }));
         fail(error);
       }
     },
-    async save(id: number, on: boolean) {
-      updateMessage(id, m => ({ ...m, saved: on }));
+    // later saves a message for later, sets its reminder, completes it.
+    async later(id: number, change: { on: boolean; remindAt?: string | null; done?: boolean }) {
+      updateMessage(id, m => ({ ...m, saved: change.on }));
+      if (!change.on || change.done !== undefined) removeFromLists(id);
       try {
-        await put(`/messages/${id}/saved`, { on });
-        if (!on && state.list?.view === "saved") set(s => ({ list: s.list ? { ...s.list, messages: s.list.messages.filter(m => m.id !== id) } : null }));
+        await put(`/messages/${id}/saved`, change);
+        laterSidebar();
+        if (state.list?.view === "later" && change.on && change.done === undefined) void loadList("later", state.list.tab);
       } catch (error) {
-        updateMessage(id, m => ({ ...m, saved: !on }));
+        updateMessage(id, m => ({ ...m, saved: !change.on }));
         fail(error);
       }
     },
-    async markUnread(id: number) {
+    async markUnread(id: number, inThread = false) {
       try {
-        const r = await post<{ conversation: number; thread: number | null; lastRead: number }>(`/messages/${id}/unread`);
+        const r = await post<{ conversation: number; thread: number | null; lastRead: number }>(`/messages/${id}/unread${inThread ? "?thread" : ""}`);
         if (r.thread === null) {
           set(s => ({ page: s.page?.conversation === r.conversation ? { ...s.page, newLine: r.lastRead } : s.page }));
           heldUnread = r.conversation;
@@ -721,6 +883,11 @@ export function createStore(initial: Initial) {
     async follow(root: number, on: boolean) {
       set(s => ({ thread: s.thread?.root.id === root ? { ...s.thread, following: on } : s.thread }));
       try { await put(`/threads/${root}/follow`, { on }); } catch (error) { fail(error); }
+    },
+    async seeActivity() {
+      if (!state.reactionsUnread) return;
+      set({ reactionsUnread: 0, activitySeen: new Date().toISOString() });
+      try { await put("/activity/seen", {}); } catch { /* seen again later */ }
     },
 
     // The composer.
@@ -744,9 +911,10 @@ export function createStore(initial: Initial) {
     stopTyping() { lastTyping = 0; },
 
     // Conversations.
-    async create(input: { kind: "public" | "private"; name: string; about?: string; members: string[]; groups: string[] }) {
+    async create(input: { kind: "public" | "private"; name: string; about?: string; members: string[]; groups: string[] }, section?: number) {
       const made = await post<Conversation>("/conversations", input);
       set(s => ({ conversations: [...s.conversations.filter(c => c.id !== made.id), made] }));
+      if (section) await actions.settings(made.id, { section });
       await go({ view: "conversation", id: made.id, thread: null, message: null });
     },
     async direct(members: string[]) {
@@ -754,18 +922,23 @@ export function createStore(initial: Initial) {
       set(s => ({ conversations: [...s.conversations.filter(c => c.id !== made.id), made] }));
       ensurePeople(made.people);
       await go({ view: "conversation", id: made.id, thread: null, message: null });
+      return made;
     },
     async join(id: number) {
       try {
-        const joined = await post<Conversation>(`/conversations/${id}/join`);
-        set(s => ({ conversations: [...s.conversations.filter(c => c.id !== id), joined], viewing: s.viewing?.id === id ? joined : s.viewing }));
+        const now = await post<Conversation>(`/conversations/${id}/join`);
+        set(s => ({ conversations: [...s.conversations.filter(c => c.id !== id), now], viewing: s.viewing?.id === id ? { ...now, topic: s.viewing.topic } : s.viewing, browse: s.browse?.map(c => (c.id === id ? { ...c, joined: true } : c)) ?? null }));
       } catch (error) { fail(error); }
     },
     async leave(id: number) {
-      await post(`/conversations/${id}/leave`);
-      set(s => ({ conversations: s.conversations.filter(c => c.id !== id), detailsOpen: false }));
-      const next = state.conversations.find(c => c.isDefault) ?? state.conversations[0];
-      await go(next ? { view: "conversation", id: next.id, thread: null, message: null } : { view: "browse" });
+      try {
+        await post(`/conversations/${id}/leave`);
+      } catch (error) { return fail(error); }
+      set(s => ({ conversations: s.conversations.filter(c => c.id !== id), panel: null, browse: s.browse?.map(c => (c.id === id ? { ...c, joined: false } : c)) ?? null }));
+      if (state.viewing?.id === id) {
+        const next = state.conversations.find(c => c.isDefault) ?? state.conversations[0];
+        await go(next ? { view: "conversation", id: next.id, thread: null, message: null } : { view: "browse" });
+      }
     },
     async add(id: number, members: string[], groups: string[]) {
       await post(`/conversations/${id}/members`, { members, groups });
@@ -783,27 +956,77 @@ export function createStore(initial: Initial) {
         void loadDetails(id);
       } catch (error) { fail(error); }
     },
-    async update(id: number, change: { name?: string; about?: string; archived?: boolean; confidential?: boolean }) {
+    async update(id: number, change: { name?: string; about?: string; topic?: string; archived?: boolean; confidential?: boolean }) {
       // A switch moves at once; the answer sets it right.
       if (change.confidential !== undefined) updateConversation(id, c => ({ ...c, confidential: change.confidential! }));
+      if (change.topic !== undefined) updateConversation(id, c => ({ ...c, topic: change.topic || null }));
       const updated = await patch<Conversation>(`/conversations/${id}`, change);
       updateConversation(id, () => updated);
       if (change.archived) set(s => ({ conversations: s.conversations.filter(c => c.id !== id), viewing: s.viewing?.id === id ? updated : s.viewing }));
       if (change.archived === false) set(s => ({ conversations: [...s.conversations.filter(c => c.id !== id), updated] }));
-      if (state.detailsOpen) void loadDetails(id);
+      if (state.panel?.kind === "details") void loadDetails(id);
     },
-    async settings(id: number, change: { notify?: Conversation["notify"]; starred?: boolean }) {
+    async settings(id: number, change: { notify?: Conversation["notify"]; starred?: boolean; muted?: boolean; section?: number | null }) {
       updateConversation(id, c => ({ ...c, ...change }));
       try { await put(`/conversations/${id}/settings`, change); } catch (error) { fail(error); }
     },
+
+    // Sections of the sidebar.
+    async createSection(name: string, move?: number) {
+      try {
+        const made = await post<Section>("/sections", { name });
+        set(s => ({ sections: [...s.sections, made] }));
+        if (move) await actions.settings(move, { section: made.id });
+      } catch (error) { fail(error); }
+    },
+    async renameSection(id: number, name: string) {
+      set(s => ({ sections: s.sections.map(x => (x.id === id ? { ...x, name } : x)) }));
+      try { await patch(`/sections/${id}`, { name }); } catch (error) { fail(error); }
+    },
+    async deleteSection(id: number) {
+      set(s => ({ sections: s.sections.filter(x => x.id !== id), conversations: s.conversations.map(c => (c.section === id ? { ...c, section: null } : c)) }));
+      try { await del(`/sections/${id}`); } catch (error) { fail(error); }
+    },
+
+    // The member's status, away and paused notifications.
+    async setMood(change: { emoji?: string | null; text?: string | null; until?: string | null; away?: boolean; pausedUntil?: string | null }) {
+      try {
+        const me = await put<Person>("/status", change);
+        set(s => ({ people: { ...s.people, [me.id]: me } }));
+        track();
+      } catch (error) { fail(error); }
+    },
+
     async people(q: string): Promise<Person[]> {
       const found = await get<Person[]>(`/people?q=${encodeURIComponent(q)}`);
-      set(s => ({ people: { ...s.people, ...Object.fromEntries(found.map(p => [p.id, p])) } }));
+      set(s => ({ people: { ...s.people, ...Object.fromEntries(found.filter(p => !s.people[p.id]).map(p => [p.id, p])) } }));
       return found;
     },
-    groups: () => get<{ id: string; name: string; size: number }[]>("/groups"),
-    browse: () => get<Conversation[]>("/conversations"),
+    async loadGroups(): Promise<Group[]> {
+      if (state.groups) return state.groups;
+      const groups = await get<Group[]>("/groups");
+      set({ groups });
+      return groups;
+    },
+    browseList: () => get<Conversation[]>("/conversations"),
   };
 
   return { get: () => state, subscribe, actions };
+}
+
+// The emoji a member reacts with most, kept on the device: the quick
+// reactions and the picker's first row.
+const frequentKey = "chat.emoji";
+export function frequentEmoji(): string[] {
+  try {
+    const kept = JSON.parse(localStorage.getItem(frequentKey) ?? "[]") as unknown;
+    return Array.isArray(kept) ? kept.filter((e): e is string => typeof e === "string").slice(0, 16) : [];
+  } catch {
+    return [];
+  }
+}
+function rememberEmoji(emoji: string) {
+  try {
+    localStorage.setItem(frequentKey, JSON.stringify([emoji, ...frequentEmoji().filter(e => e !== emoji)].slice(0, 16)));
+  } catch { /* not kept */ }
 }

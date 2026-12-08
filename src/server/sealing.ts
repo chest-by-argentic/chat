@@ -10,6 +10,8 @@ export const context = {
   file: (object: string) => `f:${object}`,
   draft: (member: string, conversation: number, thread: number) => `d:${member}:${conversation}:${thread}`,
   about: (conversation: number) => `about:${conversation}`,
+  topic: (conversation: number) => `topic:${conversation}`,
+  status: (member: string) => `s:${member}`,
 };
 
 type ToSeal = { value: string; context: string };

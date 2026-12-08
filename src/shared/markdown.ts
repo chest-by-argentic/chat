@@ -7,7 +7,8 @@
 // paragraphs (line breaks kept). Inline: `code`, *bold* (**bold**),
 // _italic_, ~strike~ (~~strike~~), [label](https://…), bare https:// and
 // http:// links, and the tokens the composer writes: <@mbr_…> (a member),
-// <#12> (a channel), <!channel>, <!here>.
+// <#12> (a channel), <!group:grp_…> (a group of the Chest), <!channel>,
+// <!here>.
 
 export type Inline =
   | string
@@ -15,6 +16,7 @@ export type Inline =
   | { t: "code"; text: string }
   | { t: "link"; href: string; c: Inline[] }
   | { t: "mention"; id: string }
+  | { t: "group"; id: string }
   | { t: "channel"; id: number }
   | { t: "special"; kind: "channel" | "here" }
   | { t: "br" };
@@ -27,7 +29,7 @@ export type Block =
   | { t: "ol"; start: number; items: Inline[][] };
 
 // The tokens a composer writes, as they are stored.
-const token = /^<(@mbr_[a-z2-7]{26}|#[1-9][0-9]{0,17}|!channel|!here)>/u;
+const token = /^<(@mbr_[a-z2-7]{26}|#[1-9][0-9]{0,17}|!group:grp_[a-z2-7]{26}|!channel|!here)>/u;
 // A link a page may open: the web and mail, nothing else (no javascript:,
 // no data:).
 const safeHref = /^(https?:\/\/[^\s<>"]+|mailto:[^\s<>"@]+@[^\s<>"]+)$/iu;
@@ -151,7 +153,7 @@ export function inline(text: string, depth = 0): Inline[] {
       const m = token.exec(rest);
       if (m) {
         const body = m[1]!;
-        push(body.startsWith("@") ? { t: "mention", id: body.slice(1) } : body.startsWith("#") ? { t: "channel", id: Number(body.slice(1)) } : { t: "special", kind: body === "!here" ? "here" : "channel" });
+        push(body.startsWith("@") ? { t: "mention", id: body.slice(1) } : body.startsWith("#") ? { t: "channel", id: Number(body.slice(1)) } : body.startsWith("!group:") ? { t: "group", id: body.slice(7) } : { t: "special", kind: body === "!here" ? "here" : "channel" });
         i += m[0].length;
         continue;
       }
@@ -214,16 +216,17 @@ function closing(text: string, from: number, ch: string, width: number): number 
   return -1;
 }
 
-// What a text mentions, outside code: members, and @channel / @here.
-export type Mentions = { members: string[]; channel: boolean; here: boolean; channels: number[] };
+// What a text mentions, outside code: members, groups, and @channel / @here.
+export type Mentions = { members: string[]; groups: string[]; channel: boolean; here: boolean; channels: number[] };
 
 export function mentions(text: string): Mentions {
-  const found: Mentions = { members: [], channel: false, here: false, channels: [] };
+  const found: Mentions = { members: [], groups: [], channel: false, here: false, channels: [] };
   const walk = (nodes: Inline[]) => {
     for (const node of nodes) {
       if (typeof node === "string") continue;
       if (node.t === "mention" && !found.members.includes(node.id)) found.members.push(node.id);
       else if (node.t === "channel" && !found.channels.includes(node.id)) found.channels.push(node.id);
+      else if (node.t === "group" && !found.groups.includes(node.id)) found.groups.push(node.id);
       else if (node.t === "special") found[node.kind] = true;
       else if ("c" in node) walk(node.c);
     }
@@ -241,7 +244,7 @@ export function mentions(text: string): Mentions {
 
 // plain is a text as words, for a search or a short quote: formatting
 // removed, tokens named by the given functions.
-export function plain(text: string, name: { member(id: string): string; channel(id: number): string; special(kind: "channel" | "here"): string }): string {
+export function plain(text: string, name: { member(id: string): string; channel(id: number): string; special(kind: "channel" | "here"): string; group?(id: string): string }): string {
   const words: string[] = [];
   const walk = (nodes: Inline[]) => {
     for (const node of nodes) {
@@ -250,6 +253,7 @@ export function plain(text: string, name: { member(id: string): string; channel(
       else if (node.t === "mention") words.push("@" + name.member(node.id));
       else if (node.t === "channel") words.push("#" + name.channel(node.id));
       else if (node.t === "special") words.push("@" + name.special(node.kind));
+      else if (node.t === "group") words.push("@" + (name.group?.(node.id) ?? ""));
       else if (node.t === "br") words.push(" ");
       else walk(node.c);
     }

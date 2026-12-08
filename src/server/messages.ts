@@ -1,13 +1,14 @@
 import type { Member } from "@argentic/chest-sdk/member";
 import * as files from "@argentic/chest-sdk/files";
-import type { Draft, FileInfo, Message, Page, Thread, ThreadSummary } from "../shared/types.js";
-import { isEmoji, maxFiles, maxText, pageSize } from "../shared/rules.js";
+import type { ActivityItem, Draft, FileInfo, LaterItem, Message, Page, SharedFile, Thread, ThreadSummary } from "../shared/types.js";
+import { isEmoji, maxFiles, maxText, pageSize, quarterHour } from "../shared/rules.js";
 import { mentions as mentionsOf } from "../shared/markdown.js";
 import type postgres from "postgres";
 import { db, type Sql } from "./db.js";
 import { Problem, forbidden, invalid, notFound } from "./problem.js";
 import { context, open, seal } from "./sealing.js";
 import { access, membersOf, writable, type Access } from "./conversations.js";
+import { groupMembers, groups as allGroups } from "./people.js";
 import { afterPost, afterRead, refreshBadges } from "./notify.js";
 import { later } from "./later.js";
 import * as live from "./live.js";
@@ -32,6 +33,8 @@ export type MessageRow = {
   reply_count: number;
   last_reply_at: Date | null;
   repliers: string[];
+  also_channel: boolean;
+  mention_groups: string[];
 };
 
 type AttachmentRow = { id: number; message_id: number; object: string; name: string; type: string; size: number; width: number | null; height: number | null };
@@ -61,6 +64,9 @@ const readable = (sql: Sql, who: string) => sql`(c.kind = 'public' or exists (se
 export async function hydrate(sql: Sql, request: Request, who: Member, rows: MessageRow[], known = new Map<number, string>()): Promise<Message[]> {
   if (!rows.length) return [];
   const ids = rows.map(r => r.id);
+  // The roots of replies also sent to the channel: their first words.
+  const rootIds = [...new Set(rows.filter(r => r.also_channel && r.thread_id !== null).map(r => r.thread_id!))];
+  const roots = rootIds.length ? await sql<MessageRow[]>`select * from messages where id = any(${rootIds}::bigint[])` : [];
   const [reactions, attachments, saved] = await Promise.all([
     sql<{ message_id: number; emoji: string; members: string[] }[]>`
       select message_id, emoji, array_agg(member_id order by created_at, member_id) as members
@@ -69,8 +75,10 @@ export async function hydrate(sql: Sql, request: Request, who: Member, rows: Mes
     sql<{ message_id: number }[]>`select message_id from saved where member_id = ${who.id} and message_id = any(${ids}::bigint[])`,
   ]);
   const bodies = rows.map(r => (r.kind === "message" && !r.deleted_at && !known.has(r.id) ? { sealed: r.body, context: context.message(r.id) } : { sealed: "", context: "" }));
-  const opened = await open(request, [...bodies, ...attachments.map(a => ({ sealed: a.name, context: context.file(a.object) }))]);
+  const opened = await open(request, [...bodies, ...attachments.map(a => ({ sealed: a.name, context: context.file(a.object) })),
+    ...roots.map(r => (r.deleted_at ? { sealed: "", context: "" } : { sealed: r.body, context: context.message(r.id) }))]);
   const names = new Map(attachments.map((a, i) => [a.id, opened[rows.length + i] ?? null]));
+  const rootOf = new Map(roots.map((r, i) => [r.id, { id: r.id, author: r.author, text: opened[rows.length + attachments.length + i] ?? null }]));
   const savedIds = new Set(saved.map(s => s.message_id));
   return rows.map((r, i) => ({
     id: r.id, conversation: r.conversation_id, thread: r.thread_id, author: r.author, kind: r.kind,
@@ -80,6 +88,8 @@ export async function hydrate(sql: Sql, request: Request, who: Member, rows: Mes
     reactions: reactions.filter(x => x.message_id === r.id).map(x => ({ emoji: x.emoji, members: x.members })),
     files: attachments.filter(a => a.message_id === r.id).map((a): FileInfo => ({ id: a.id, name: names.get(a.id) ?? null, type: a.type, size: a.size, width: a.width, height: a.height })),
     saved: savedIds.has(r.id),
+    alsoChannel: r.also_channel, root: r.also_channel && r.thread_id !== null ? rootOf.get(r.thread_id) ?? null : null,
+    groups: r.mention_groups,
   }));
 }
 
@@ -88,7 +98,8 @@ export async function hydrate(sql: Sql, request: Request, who: Member, rows: Mes
 export async function page(request: Request, who: Member, conversation: number, at: { before?: number; after?: number; around?: number } = {}): Promise<Page> {
   const sql = db();
   await access(sql, who, conversation);
-  const top = sql`conversation_id = ${conversation} and thread_id is null`;
+  // What the conversation shows: its messages, and replies also sent to it.
+  const top = sql`conversation_id = ${conversation} and (thread_id is null or also_channel)`;
   let rows: MessageRow[], before = false, after = false;
   if (at.after !== undefined) {
     rows = await sql<MessageRow[]>`select * from messages where ${top} and id > ${at.after} order by id limit ${pageSize + 1}`;
@@ -139,7 +150,7 @@ export async function thread(request: Request, who: Member, root: number, before
   return { root: first!, replies: rest, more, following: follow?.following ?? false, lastRead: follow?.last_read ?? 0 };
 }
 
-type Outgoing = { text: string; thread: number | null; files: { object: string; name: string }[] };
+type Outgoing = { text: string; thread: number | null; alsoChannel?: boolean; files: { object: string; name: string }[] };
 
 // post writes a member's message, sealed, and tells the others.
 export async function post(request: Request, who: Member, conversation: number, input: Outgoing): Promise<Message> {
@@ -147,6 +158,7 @@ export async function post(request: Request, who: Member, conversation: number, 
   if (text.length > maxText) throw new Problem(413, "too_long");
   if (!text && !input.files.length) throw invalid("empty");
   if (input.files.length > maxFiles) throw invalid("too_many_files");
+  const alsoChannel = input.thread !== null && input.alsoChannel === true;
   const sql = db();
   const a = await writable(sql, who, conversation);
   // Files: the member's own uploads, as the Chest kept them.
@@ -166,6 +178,9 @@ export async function post(request: Request, who: Member, conversation: number, 
   const members = new Set((await membersOf(sql, conversation)).map(m => m.member_id));
   const people = new Set(found.members.filter(id => members.has(id)));
   if (here) for (const id of (await live.online([...members])).online) people.add(id);
+  // A group reaches its members who are in the conversation.
+  const groups = await knownGroups(found.groups);
+  for (const g of groups) for (const id of await groupMembers(g)) if (members.has(id)) people.add(id);
   people.delete(who.id);
   const mentioned = [...people];
   const names = kept.length ? await seal(kept.map(f => ({ value: f.name.trim(), context: context.file(f.object) }))) : [];
@@ -203,8 +218,8 @@ export async function post(request: Request, who: Member, conversation: number, 
   async function write(tx: postgres.TransactionSql, id: number, body: string): Promise<MessageRow> {
     const sealed = [body, ...names];
     const [m] = await tx<MessageRow[]>`
-      insert into messages (id, conversation_id, thread_id, author, body, mentions, mention_all, mention_here, has_files)
-      values (${id}, ${conversation}, ${input.thread}, ${who.id}, ${sealed[0]!}, ${mentioned}::text[], ${everyone}, ${here}, ${kept.length > 0})
+      insert into messages (id, conversation_id, thread_id, author, body, mentions, mention_all, mention_here, has_files, also_channel, mention_groups)
+      values (${id}, ${conversation}, ${input.thread}, ${who.id}, ${sealed[0]!}, ${mentioned}::text[], ${everyone}, ${here}, ${kept.length > 0}, ${alsoChannel}, ${groups}::text[])
       returning *`;
     if (kept.length) {
       try {
@@ -220,7 +235,8 @@ export async function post(request: Request, who: Member, conversation: number, 
       await tx`insert into thread_follows (message_id, member_id, last_read) values (${input.thread}, ${who.id}, ${id})
         on conflict (message_id, member_id) do update set following = true, last_read = greatest(thread_follows.last_read, excluded.last_read)`;
       await tx`insert into thread_follows (message_id, member_id) select id, author from messages where id = ${input.thread} on conflict do nothing`;
-    } else {
+    }
+    if (input.thread === null || alsoChannel) {
       await tx`update conversations set last_message_id = greatest(last_message_id, ${id}), last_message_at = greatest(last_message_at, ${m!.created_at}) where id = ${conversation}`;
       await tx`update conversation_members set last_read = greatest(last_read, ${id}) where conversation_id = ${conversation} and member_id = ${who.id}`;
     }
@@ -252,12 +268,16 @@ export async function edit(request: Request, who: Member, id: number, raw: strin
   const explicitBefore = new Set(before ? mentionsOf(before).members : []);
   const here = row.mention_here && found.here;
   const people = new Set([...found.members.filter(m => members.has(m)), ...(here ? row.mentions.filter(m => !explicitBefore.has(m)) : [])]);
+  // Groups mentioned before and still: their members stay mentioned; a
+  // group added by the edit mentions nobody.
+  const groups = row.mention_groups.filter(g => found.groups.includes(g));
+  for (const g of groups) for (const id of await groupMembers(g)) if (members.has(id)) people.add(id);
   people.delete(who.id);
   const [sealed] = await seal([{ value: text, context: context.message(id) }]);
   const updated = await sql.begin(async tx => {
     const [u] = await tx<MessageRow[]>`
       update messages set body = ${sealed!}, edited_at = now(), mentions = ${[...people]}::text[],
-        mention_all = ${row.mention_all && found.channel}, mention_here = ${here}
+        mention_all = ${row.mention_all && found.channel}, mention_here = ${here}, mention_groups = ${groups}::text[]
       where id = ${id} and deleted_at is null returning *`;
     if (!u) throw notFound();
     const added = [...people].filter(p => !row.mentions.includes(p));
@@ -299,9 +319,10 @@ export async function remove(who: Member, id: number): Promise<void> {
         from (select count(*)::int as n, max(created_at) as last from messages where thread_id = ${row.thread_id}) s
         where r.id = ${row.thread_id} returning r.reply_count, r.deleted_at`;
       if (root && root.reply_count === 0 && root.deleted_at) await tx`delete from messages where id = ${row.thread_id}`;
-    } else {
+    }
+    if (row.thread_id === null || row.also_channel) {
       await tx`update conversations c set last_message_id = coalesce(m.id, 0), last_message_at = m.created_at
-        from (select max(id) as id, max(created_at) as created_at from messages where conversation_id = ${row.conversation_id} and thread_id is null and kind = 'message') m
+        from (select max(id) as id, max(created_at) as created_at from messages where conversation_id = ${row.conversation_id} and (thread_id is null or also_channel) and kind = 'message') m
         where c.id = ${row.conversation_id} and c.last_message_id = ${id}`;
     }
     return gone;
@@ -331,23 +352,36 @@ export async function pin(who: Member, id: number, on: boolean): Promise<void> {
   await sql`update messages set pinned_at = ${on ? sql`now()` : null}, pinned_by = ${on ? who.id : null} where id = ${id}`;
 }
 
-// save keeps or forgets a message for the member.
-export async function save(who: Member, id: number, on: boolean): Promise<void> {
+// save keeps or forgets a message for the member (Later); with a
+// reminder (a quarter hour to come, or null for none) and a completed mark.
+export async function save(who: Member, id: number, change: { on: boolean; remindAt?: string | null; done?: boolean }): Promise<void> {
   const sql = db();
   const row = await rowOf(sql, id);
   await access(sql, who, row.conversation_id);
-  if (on) await sql`insert into saved (member_id, message_id) values (${who.id}, ${id}) on conflict do nothing`;
-  else await sql`delete from saved where member_id = ${who.id} and message_id = ${id}`;
+  if (!change.on) {
+    await sql`delete from saved where member_id = ${who.id} and message_id = ${id}`;
+    return;
+  }
+  let remind: Date | null | undefined;
+  if (change.remindAt !== undefined && change.remindAt !== null) {
+    remind = new Date(change.remindAt);
+    if (Number.isNaN(remind.getTime()) || !quarterHour(remind) || remind.getTime() < Date.now() - 60_000 || remind.getTime() > Date.now() + 366 * 86_400_000) throw invalid("invalid_time");
+  } else if (change.remindAt === null) remind = null;
+  await sql`insert into saved (member_id, message_id, remind_at, done_at) values (${who.id}, ${id}, ${remind ?? null}, ${change.done ? sql`now()` : null})
+    on conflict (member_id, message_id) do update set
+      remind_at = ${remind === undefined ? sql`saved.remind_at` : remind},
+      reminded_at = ${remind === undefined ? sql`saved.reminded_at` : null},
+      done_at = ${change.done === undefined ? sql`saved.done_at` : change.done ? sql`coalesce(saved.done_at, now())` : null}`;
 }
 
 // markUnread moves the member's reading back to just before a message.
-export async function markUnread(who: Member, id: number): Promise<{ conversation: number; thread: number | null; lastRead: number }> {
+export async function markUnread(who: Member, id: number, inThread = false): Promise<{ conversation: number; thread: number | null; lastRead: number }> {
   const sql = db();
   const row = await rowOf(sql, id);
   const a = await access(sql, who, row.conversation_id);
   if (!a.membership) throw forbidden();
-  if (row.thread_id === null) {
-    const [{ prev }] = await sql<{ prev: number }[]>`select coalesce(max(id), 0)::bigint as prev from messages where conversation_id = ${row.conversation_id} and thread_id is null and id < ${id}` as unknown as [{ prev: number }];
+  if (row.thread_id === null || (row.also_channel && !inThread)) {
+    const [{ prev }] = await sql<{ prev: number }[]>`select coalesce(max(id), 0)::bigint as prev from messages where conversation_id = ${row.conversation_id} and (thread_id is null or also_channel) and id < ${id}` as unknown as [{ prev: number }];
     await sql`update conversation_members set last_read = ${prev} where conversation_id = ${row.conversation_id} and member_id = ${who.id}`;
     live.later.read(who.id, { c: row.conversation_id, m: prev, t: null });
     later("badge", () => afterRead(who.id, null));
@@ -396,16 +430,86 @@ export async function mentioning(request: Request, who: Member, before?: number)
   return hydrate(sql, request, who, rows);
 }
 
-// saved are the member's saved messages, last saved first; before is the
-// last message of the page before.
-export async function savedBy(request: Request, who: Member, before?: number): Promise<Message[]> {
+// laterItems is the member's Later: in progress (reminders due first,
+// then the last saved) or completed (the last completed first), 30 from
+// an offset.
+export async function laterItems(request: Request, who: Member, done: boolean, offset = 0): Promise<LaterItem[]> {
+  const sql = db();
+  const rows = await sql<(MessageRow & { s_created_at: Date; s_remind_at: Date | null; s_done_at: Date | null })[]>`
+    select m.*, s.created_at as s_created_at, s.remind_at as s_remind_at, s.done_at as s_done_at
+    from saved s join messages m on m.id = s.message_id join conversations c on c.id = m.conversation_id
+    where s.member_id = ${who.id} and ${readable(sql, who.id)} and ${done ? sql`s.done_at is not null` : sql`s.done_at is null`}
+    order by ${done ? sql`s.done_at desc` : sql`s.remind_at asc nulls last, s.created_at desc`}, s.message_id desc
+    offset ${offset} limit 30`;
+  const shown = await hydrate(sql, request, who, rows);
+  return rows.map((r, i) => ({ message: shown[i]!, savedAt: r.s_created_at.toISOString(), remindAt: r.s_remind_at?.toISOString() ?? null, doneAt: r.s_done_at?.toISOString() ?? null }));
+}
+
+// activity is what reached the member, newest first: messages that mention
+// them, and others' reactions to their messages; before is the time of the
+// last item of the page before.
+export async function activity(request: Request, who: Member, before?: string): Promise<ActivityItem[]> {
+  const sql = db();
+  const until = before ? new Date(before) : null;
+  if (until && Number.isNaN(until.getTime())) throw invalid();
+  const [mentions, reactions] = await Promise.all([
+    sql<MessageRow[]>`
+      select m.* from messages m join conversation_members cm on cm.conversation_id = m.conversation_id and cm.member_id = ${who.id}
+      where (m.mention_all or m.mentions <> '{}') and (m.mentions @> array[${who.id}::text] or m.mention_all)
+        and m.author <> ${who.id} and m.deleted_at is null ${until ? sql`and m.created_at < ${until}` : sql``}
+      order by m.created_at desc limit 30`,
+    sql<{ message_id: number; emoji: string; member_id: string; created_at: Date }[]>`
+      select r.message_id, r.emoji, r.member_id, r.created_at from reactions r join messages m on m.id = r.message_id
+      where m.author = ${who.id} and r.member_id <> ${who.id} ${until ? sql`and r.created_at < ${until}` : sql``}
+      order by r.created_at desc limit 30`,
+  ]);
+  const items = [
+    ...mentions.map(m => ({ kind: "mention" as const, at: m.created_at, id: m.id })),
+    ...reactions.map(r => ({ kind: "reaction" as const, at: r.created_at, id: r.message_id, emoji: r.emoji, member: r.member_id })),
+  ].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 30);
+  const ids = [...new Set(items.map(i => i.id))];
+  const rows = ids.length ? await sql<MessageRow[]>`select m.* from messages m join conversations c on c.id = m.conversation_id where m.id = any(${ids}::bigint[]) and ${readable(sql, who.id)}` : [];
+  const shown = new Map((await hydrate(sql, request, who, rows)).map(m => [m.id, m]));
+  return items.flatMap((i): ActivityItem[] => {
+    const message = shown.get(i.id);
+    if (!message) return [];
+    return i.kind === "mention" ? [{ kind: "mention", at: i.at.toISOString(), message }] : [{ kind: "reaction", at: i.at.toISOString(), message, emoji: i.emoji, member: i.member }];
+  });
+}
+
+// seeActivity notes the member looked at Activity: reactions before now are
+// no longer new.
+export async function seeActivity(who: Member): Promise<void> {
+  await db()`update people set activity_seen = now() where member_id = ${who.id}`;
+}
+
+// sent are the member's own messages, newest first.
+export async function sent(request: Request, who: Member, before?: number): Promise<Message[]> {
   const sql = db();
   const rows = await sql<MessageRow[]>`
-    select m.* from saved s join messages m on m.id = s.message_id join conversations c on c.id = m.conversation_id
-    where s.member_id = ${who.id} and ${readable(sql, who.id)}
-      ${before ? sql`and (s.created_at, s.message_id) < (select created_at, message_id from saved where member_id = ${who.id} and message_id = ${before})` : sql``}
-    order by s.created_at desc, s.message_id desc limit 30`;
+    select m.* from messages m join conversations c on c.id = m.conversation_id
+    where m.author = ${who.id} and m.kind = 'message' and m.deleted_at is null and ${readable(sql, who.id)}
+      ${before ? sql`and m.id < ${before}` : sql``}
+    order by m.id desc limit 30`;
   return hydrate(sql, request, who, rows);
+}
+
+// shared are a conversation's files, the latest 100.
+export async function shared(request: Request, who: Member, conversation: number): Promise<SharedFile[]> {
+  const sql = db();
+  await access(sql, who, conversation);
+  const rows = await sql<(AttachmentRow & { author: string; at: Date })[]>`
+    select a.*, m.author, m.created_at as at from attachments a join messages m on m.id = a.message_id
+    where m.conversation_id = ${conversation} and m.deleted_at is null order by a.id desc limit 100`;
+  const names = await open(request, rows.map(a => ({ sealed: a.name, context: context.file(a.object) })));
+  return rows.map((a, i) => ({ file: { id: a.id, name: names[i] ?? null, type: a.type, size: a.size, width: a.width, height: a.height }, message: a.message_id, author: a.author, at: a.at.toISOString() }));
+}
+
+// knownGroups keeps the ids of groups the tool sees.
+async function knownGroups(ids: string[]): Promise<string[]> {
+  if (!ids.length) return [];
+  const seen = new Set((await allGroups()).map(g => g.id));
+  return ids.filter(g => seen.has(g));
 }
 
 // threads are those the member follows, latest reply first, with what is

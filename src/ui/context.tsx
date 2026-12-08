@@ -46,3 +46,25 @@ export function titleOf(c: Pick<Conversation, "kind" | "name" | "people">, peopl
   if (!others.length) return `${nameOf(people[me], w)} ${w.youSuffix}`;
   return others.map(id => nameOf(people[id], w)).join(", ");
 }
+
+// where names a conversation as a place: "#design", or its people.
+export function whereOf(c: Pick<Conversation, "kind" | "name" | "people"> | undefined, people: Record<string, Person>, me: string, w: Words): string {
+  if (!c) return "";
+  return c.kind === "direct" ? titleOf(c, people, me, w) : `#${c.name}`;
+}
+
+// linkedMessage reads a link to one of Chat's messages (Copy link): the
+// message it points to, if it is one of this Chat's.
+export function linkedMessage(href: string): { conversation: number; message: number } | null {
+  let url: URL;
+  try {
+    url = new URL(href, typeof location === "undefined" ? "http://x" : location.origin);
+  } catch {
+    return null;
+  }
+  if (typeof location !== "undefined" && url.origin !== location.origin) return null;
+  const m = /^\/chest\/c\/([1-9][0-9]{0,15})(?:\/t\/([1-9][0-9]{0,15}))?\/?$/u.exec(url.pathname);
+  if (!m) return null;
+  const message = Number(url.searchParams.get("m") ?? m[2] ?? NaN);
+  return Number.isSafeInteger(message) && message > 0 ? { conversation: Number(m[1]), message } : null;
+}

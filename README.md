@@ -1,6 +1,6 @@
 # Chat
 
-Team messaging for a Chest by Argentic: channels,
+Team messaging for a Chest by Argentic, as a team uses Slack: channels,
 direct messages and threads, live on every open page, with every message
 sealed by the Chest.
 
@@ -8,13 +8,25 @@ sealed by the Chest.
   ones by invitation, and channels given to a group of the Chest (its
   members come and go with the group). A default `#general` everyone joins.
 - **Direct messages** for one to nine people (alone, it is your notes).
-- **Threads**, **mentions** (`@someone`, `@channel`, `@here`),
-  **reactions**, **pins**, **saved** messages, **drafts** that follow you
-  from one device to another, **Mark unread**.
+- **Threads** (a reply may be *also sent to the channel*), **mentions**
+  (`@someone`, `@a-group`, `@channel`, `@here`), **reactions** with an
+  emoji picker, **pins**, **forward**, links to messages shown as the
+  message, **drafts** that follow you from one device to another, **Mark
+  unread**, **Mark all as read**.
+- **Views**: **Threads**, **Activity** (mentions, reactions to your
+  messages), **Later** (saved messages with reminders, in progress and
+  completed), **Drafts & sent**, **People**, **Browse channels**.
+- **Your sidebar**: sections of your own, folded or not, **Starred**,
+  **mute**; your **status** (emoji, words, cleared after a time), **away**
+  set by hand, **Pause notifications**; **profiles** with local time.
+- A **composer** with a formatting bar and Slack's keys (bold, italic,
+  strike, link, lists, quote, code, code block).
 - **Files and images**, sent by the browser straight to the Chest, shown
   as thumbnails.
-- **Search** across everything you may read, with filters (`in:#channel`,
-  `from:@name`, `has:file`, `is:thread`, `before:`, `after:`).
+- **Search** across everything you may read, with filters as chips
+  (`in:#channel`, `from:@name`, `has:file`, `has:link`, `has:pin`,
+  `has:reaction`, `is:thread`, `during:`, `before:`, `after:`), the words
+  found marked.
 - **Live**: new messages, edits, reactions, who is typing, who is active —
   through the Chest's realtime service, so the tool itself can sleep while
   nobody writes.
@@ -23,15 +35,16 @@ sealed by the Chest.
   *Nothing*; only when you are not watching that conversation (Chat
   closed, hidden, or open on another one); withdrawn once read.
   **Badges** count unread direct messages and mentions.
-- **Keyboard** (`⌘/Ctrl K` to jump anywhere, `⌘/Ctrl /` for the list),
+- **Keyboard**: Slack's keys (`⌘/Ctrl K` to jump anywhere, `⌘/Ctrl /`
+  for the list),
   **phone** layout, **light and dark**, **English and French**,
   accessible (WCAG 2.1 AA checked with axe).
 
 ## What is sealed
 
 The Chest seals with the tool's key, and opens only for a member who may
-read it, every text a member writes: **messages, file names, drafts and
-channel descriptions**. The Chest's database console, its agents, backups
+read it, every text a member writes: **messages, file names, drafts,
+channel topics and descriptions, status texts**. The Chest's database console, its agents, backups
 and Perseus see `Sealed`; the Chest's admins see no message they could not
 read in Chat itself.
 
@@ -62,14 +75,15 @@ this repository; the owner or an admin approves what it asks:
 | `realtime` | Live pages; the tool sleeps meanwhile |
 | `receives: member.*` | A member's groups changed; erasure of a person's data |
 | schedule `tidy`, nightly | Removes files uploaded and never sent |
+| schedule `reminders`, every 15 minutes | Sends the Later reminders that are due (who and where, never the words) |
 
 No network access, no public part.
 
 ## Develop
 
 Node 22 or later. The stack: TypeScript, a [Hono](https://hono.dev)
-server rendering React on the server, one island hydrated in the browser,
-[Vite](https://vite.dev) for both builds, PostgreSQL through
+server that hands the page its first state as JSON in the page itself,
+React rendering in the browser, [Vite](https://vite.dev) for both builds, PostgreSQL through
 [postgres](https://github.com/porsager/postgres), and
 [`@argentic/chest-sdk`](https://github.com/chest-by-argentic/Chest-SDK)
 as the packed tarball in `vendor/`.
@@ -90,8 +104,9 @@ person, another in a second browser to talk to yourself.
 | `migrations/` | The database, played by the Chest in order |
 | `src/server/` | Pages and the JSON API under `/chest`, sealing, live events, notifications, search, the Chest's events and schedule |
 | `src/shared/` | What the server and the page share: the markdown reader, rules, routes, times, types, the words (`i18n/en.ts`, `fr.ts`), emoji |
-| `src/ui/` | The page: `store.ts` (state, actions, live events) and its panes |
+| `src/ui/` | The page: `store.ts` (state, actions, live events), `App.tsx` (the frame, Slack's keys), the panes (`Sidebar`, `Conversation`, `Thread`, `Panel`, `Views`), `Message`, `Composer`, `Dialogs`, `ui.tsx` (icons, menus, dialogs) |
 | `src/client/` | The browser's entry and the stylesheet |
+| `public/assets/fonts/` | Inter (its licence beside it), served with the page |
 | `test/` | Unit, API and browser tests; `harness/` is the local Chest they run against |
 | `vendor/` | The SDK, packed; never edited here |
 
@@ -100,12 +115,16 @@ person, another in a second browser to talk to yourself.
 - **Data.** Member and group ids only (`mbr_…`, `grp_…`); names are asked
   of the Chest when shown. A sealed value is bound to its row (a message
   to `m:<id>`, a file name to `f:<object>`, a draft to
-  `d:<member>:<conversation>:<thread>`): copied elsewhere, it opens
-  nowhere. A message's id is taken and its body sealed before its
+  `d:<member>:<conversation>:<thread>`, a topic to `topic:<id>`, a
+  status to `s:<member>`): copied elsewhere, it opens nowhere. A message's id is taken and its body sealed before its
   transaction, which checks under the conversation's lock that no later id
   was written (else it takes a new one): ids follow commit order.
+- **Replies also sent to the channel** are thread replies marked
+  `also_channel`: the conversation's page, unread counts and notices read
+  them as its messages too.
 - **Live.** Each page tracks its presence on `everyone` (active, or away
-  when hidden), joins `c:<id>` for every conversation its member is in —
+  when hidden or set so by hand, and the version of its status: other
+  pages ask for that person's status when it moves), joins `c:<id>` for every conversation its member is in —
   the Chest lets in only members listed in `conversation_members` — and
   tells the Chest which one is on screen (`focus`). Feeds of `messages`
   (ids, author, times, mentions) and `reactions` move the sidebar's counts

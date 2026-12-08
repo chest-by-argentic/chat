@@ -1,6 +1,6 @@
 import type { Member } from "@argentic/chest-sdk/member";
 import type { Conversation, Details, Kind, NotifySetting } from "../shared/types.js";
-import { maxAbout, maxDirect, channelName } from "../shared/rules.js";
+import { maxAbout, maxDirect, maxTopic, channelName } from "../shared/rules.js";
 import { db, type Sql } from "./db.js";
 import { Problem, forbidden, invalid, notFound } from "./problem.js";
 import { context, open, seal } from "./sealing.js";
@@ -19,6 +19,7 @@ type ConversationRow = {
   kind: Kind;
   name: string | null;
   about: string | null;
+  topic: string | null;
   direct_key: string | null;
   created_by: string | null;
   created_at: Date;
@@ -29,7 +30,7 @@ type ConversationRow = {
   last_message_at: Date | null;
 };
 
-type MembershipRow = { added: boolean; last_read: number; notify: NotifySetting; starred: boolean };
+type MembershipRow = { added: boolean; last_read: number; notify: NotifySetting; starred: boolean; muted: boolean; section_id: number | null };
 
 // What a member may do in a conversation.
 export type Access = {
@@ -44,13 +45,13 @@ export type Access = {
 };
 
 export async function access(sql: Sql, who: Member, id: number): Promise<Access> {
-  const [row] = await sql<(ConversationRow & { m_added: boolean | null; m_last_read: number | null; m_notify: NotifySetting | null; m_starred: boolean | null })[]>`
-    select c.*, m.added as m_added, m.last_read as m_last_read, m.notify as m_notify, m.starred as m_starred
+  const [row] = await sql<(ConversationRow & { m_added: boolean | null; m_last_read: number | null; m_notify: NotifySetting | null; m_starred: boolean | null; m_muted: boolean | null; m_section_id: number | null })[]>`
+    select c.*, m.added as m_added, m.last_read as m_last_read, m.notify as m_notify, m.starred as m_starred, m.muted as m_muted, m.section_id as m_section_id
     from conversations c left join conversation_members m on m.conversation_id = c.id and m.member_id = ${who.id}
     where c.id = ${id}`;
   if (!row) throw notFound();
-  const { m_added, m_last_read, m_notify, m_starred, ...conversation } = row;
-  const membership = m_added === null ? null : { added: m_added, last_read: m_last_read!, notify: m_notify!, starred: m_starred! };
+  const { m_added, m_last_read, m_notify, m_starred, m_muted, m_section_id, ...conversation } = row;
+  const membership = m_added === null ? null : { added: m_added, last_read: m_last_read!, notify: m_notify!, starred: m_starred!, muted: m_muted!, section_id: m_section_id };
   const read = conversation.kind === "public" || membership !== null;
   if (!read) throw notFound();
   return {
@@ -73,7 +74,7 @@ export async function writable(sql: Sql, who: Member, id: number): Promise<Acces
 // archived, with their counts.
 export async function list(sql: Sql, who: Member): Promise<Conversation[]> {
   const rows = await sql<(ConversationRow & MembershipRow & { people: string[] | null; count: number })[]>`
-    select c.*, cm.added, cm.last_read, cm.notify, cm.starred,
+    select c.*, cm.added, cm.last_read, cm.notify, cm.starred, cm.muted, cm.section_id,
       case when c.kind = 'direct' then (select array_agg(p.member_id order by p.member_id) from conversation_members p where p.conversation_id = c.id) end as people,
       (select count(*) from conversation_members p where p.conversation_id = c.id)::int as count
     from conversation_members cm join conversations c on c.id = cm.conversation_id
@@ -88,26 +89,31 @@ function conversation(c: ConversationRow, m: MembershipRow | null, people: strin
     archived: c.archived_at !== null, joined: m !== null, starred: m?.starred ?? false, notify: m?.notify ?? "default",
     unread: counts?.unread ?? 0, mentions: counts?.mentions ?? 0, lastRead: m?.last_read ?? 0,
     lastMessageId: c.last_message_id, lastMessageAt: c.last_message_at?.toISOString() ?? null,
-    isDefault: c.is_default, confidential: c.confidential, createdBy: c.created_by,
+    isDefault: c.is_default, confidential: c.confidential, createdBy: c.created_by, createdAt: c.created_at.toISOString(),
+    muted: m?.muted ?? false, section: m?.section_id ?? null,
   };
 }
 
 // one is a conversation as a member sees it, in the sidebar or not (a
 // public channel they preview, an archived one they open).
-export async function one(sql: Sql, who: Member, id: number): Promise<Conversation> {
+export async function one(sql: Sql, who: Member, id: number, request?: Request): Promise<Conversation> {
   const a = await access(sql, who, id);
   const members = (await sql<{ member_id: string }[]>`select member_id from conversation_members where conversation_id = ${id} order by member_id`).map(r => r.member_id);
   const [counts] = a.membership ? await summaries(sql, [who.id], id) : [];
-  return conversation(a.conversation, a.membership, a.conversation.kind === "direct" ? members : [], members.length, counts);
+  const shown = conversation(a.conversation, a.membership, a.conversation.kind === "direct" ? members : [], members.length, counts);
+  if (!request) return shown;
+  const [topic] = a.conversation.topic ? await open(request, [{ sealed: a.conversation.topic, context: context.topic(id) }]) : [null];
+  return { ...shown, topic: topic || null };
 }
 
 // browse lists the public channels, with how many are in each.
-export async function browse(sql: Sql, who: Member): Promise<Conversation[]> {
+export async function browse(sql: Sql, request: Request, who: Member): Promise<Conversation[]> {
   const rows = await sql<(ConversationRow & { joined: boolean; count: number })[]>`
     select c.*, exists (select 1 from conversation_members m where m.conversation_id = c.id and m.member_id = ${who.id}) as joined,
       (select count(*) from conversation_members m where m.conversation_id = c.id)::int as count
     from conversations c where c.kind = 'public' order by c.archived_at is not null, c.name`;
-  return rows.map(r => conversation(r, r.joined ? { added: true, last_read: 0, notify: "default", starred: false } : null, [], r.count));
+  const topics = await open(request, rows.map(r => ({ sealed: r.topic ?? "", context: context.topic(r.id) })));
+  return rows.map((r, i) => ({ ...conversation(r, r.joined ? { added: true, last_read: 0, notify: "default", starred: false, muted: false, section_id: null } : null, [], r.count), topic: topics[i] || null }));
 }
 
 // details are what the Details panel shows.
@@ -116,9 +122,9 @@ export async function details(sql: Sql, request: Request, who: Member, id: numbe
   const members = (await sql<{ member_id: string }[]>`select member_id from conversation_members where conversation_id = ${id} order by joined_at, member_id`).map(r => r.member_id);
   const given = (await sql<{ group_id: string }[]>`select group_id from conversation_groups where conversation_id = ${id}`).map(r => r.group_id);
   const names = given.length ? new Map((await allGroups()).map(g => [g.id, g.name])) : new Map<string, string>();
-  const [about] = a.conversation.about ? await open(request, [{ sealed: a.conversation.about, context: context.about(id) }]) : [null];
+  const [about, topic] = await open(request, [{ sealed: a.conversation.about ?? "", context: context.about(id) }, { sealed: a.conversation.topic ?? "", context: context.topic(id) }]);
   return {
-    id, about: about ?? null, members, memberCount: members.length,
+    id, about: about || null, topic: topic || null, members, memberCount: members.length,
     groups: given.filter(g => names.has(g)).map(g => ({ id: g, name: names.get(g)! })),
     canManage: a.manage,
   };
@@ -276,7 +282,7 @@ export async function removeGroup(who: Member, id: number, group: string): Promi
 
 // update renames, describes, archives or unarchives a channel. Any member
 // of it describes it; renaming and archiving are its manager's.
-export async function update(who: Member, id: number, input: { name?: string; about?: string; archived?: boolean; confidential?: boolean }): Promise<void> {
+export async function update(who: Member, id: number, input: { name?: string; about?: string; topic?: string; archived?: boolean; confidential?: boolean }): Promise<void> {
   const people = await db().begin(async sql => {
     const a = await access(sql, who, id);
     const c = a.conversation;
@@ -299,6 +305,14 @@ export async function update(who: Member, id: number, input: { name?: string; ab
       await sql`update conversations set about = ${sealed ?? null} where id = ${id}`;
       await addLine(sql, id, who.id, "about");
     }
+    if (input.topic !== undefined) {
+      if (!a.write) throw forbidden();
+      const topic = input.topic.replace(/\s+/gu, " ").trim();
+      if (topic.length > maxTopic) throw invalid();
+      const [sealed] = topic ? await seal([{ value: topic, context: context.topic(id) }]) : [null];
+      await sql`update conversations set topic = ${sealed ?? null} where id = ${id}`;
+      await addLine(sql, id, who.id, "topic");
+    }
     // Confidential: its managers decide; the notices of its next messages
     // name who and where only.
     if (input.confidential !== undefined && input.confidential !== c.confidential) {
@@ -316,15 +330,35 @@ export async function update(who: Member, id: number, input: { name?: string; ab
   live.later.conversations(people);
 }
 
-// settings are a member's own: their notifications and star.
-export async function settings(who: Member, id: number, input: { notify?: NotifySetting; starred?: boolean }): Promise<void> {
-  const changed = await db()`
+// settings are a member's own: their notifications, mute, star and
+// section (one of theirs, or none: 0).
+export async function settings(who: Member, id: number, input: { notify?: NotifySetting; starred?: boolean; muted?: boolean; section?: number }): Promise<void> {
+  const sql = db();
+  if (input.section) {
+    const [mine] = await sql`select 1 from sections where id = ${input.section} and member_id = ${who.id}`;
+    if (!mine) throw invalid("invalid_section");
+  }
+  const changed = await sql`
     update conversation_members set
       notify = coalesce(${input.notify ?? null}, notify),
-      starred = coalesce(${input.starred ?? null}, starred)
+      starred = coalesce(${input.starred ?? null}, starred),
+      muted = coalesce(${input.muted ?? null}, muted),
+      section_id = ${input.section === undefined ? sql`section_id` : input.section || null}
     where conversation_id = ${id} and member_id = ${who.id} returning 1`;
   if (!changed.length) throw notFound();
   live.later.conversations([who.id]);
+  if (input.muted !== undefined) later("badge", () => afterRead(who.id, null));
+}
+
+// readAll marks every conversation of the member read (Shift-Esc).
+export async function readAll(who: Member): Promise<void> {
+  const read = await db()<{ conversation_id: number }[]>`
+    update conversation_members m set last_read = c.last_message_id from conversations c
+    where c.id = m.conversation_id and m.member_id = ${who.id} and m.last_read < c.last_message_id returning m.conversation_id`;
+  live.later.conversations([who.id]);
+  later("after a read", async () => {
+    for (const r of read) await afterRead(who.id, `c:${r.conversation_id}`);
+  });
 }
 
 // firstVisit records a member the first time they come, and puts them in
@@ -380,6 +414,6 @@ export async function markRead(who: Member, id: number, upTo: number): Promise<v
 }
 
 // members are the ids in a conversation.
-export async function membersOf(sql: Sql, id: number): Promise<{ member_id: string; notify: NotifySetting }[]> {
-  return sql<{ member_id: string; notify: NotifySetting }[]>`select member_id, notify from conversation_members where conversation_id = ${id}`;
+export async function membersOf(sql: Sql, id: number): Promise<{ member_id: string; notify: NotifySetting; muted: boolean }[]> {
+  return sql<{ member_id: string; notify: NotifySetting; muted: boolean }[]>`select member_id, notify, muted from conversation_members where conversation_id = ${id}`;
 }

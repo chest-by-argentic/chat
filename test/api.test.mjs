@@ -42,8 +42,9 @@ test("the page: the member's frame under the tool's policy; nobody else", async 
   const page = await fetch(local.url + "/chest", { headers: { cookie: `member=${camille.id}` } });
   assert.equal(page.status, 200);
   const html = await page.text();
-  assert.match(html, /data-island="Chat"/u);
-  assert.match(page.headers.get("content-security-policy"), /script-src 'self' 'nonce-[^']+'; style-src 'self' 'nonce-/u);
+  assert.match(html, /<div id="app"><\/div>/u);
+  assert.match(html, /<script type="application\/json" id="initial">\{/u);
+  assert.match(page.headers.get("content-security-policy"), /script-src 'self' 'nonce-[^']+'; style-src 'self';/u);
   assert.doesNotMatch(page.headers.get("content-security-policy"), /unsafe-inline/u);
   assert.equal((await fetch(local.url + "/chest")).status, 401);
   assert.equal((await fetch(local.url + "/chest/nowhere", { headers: { cookie: `member=${camille.id}` } })).status, 404);
@@ -351,7 +352,7 @@ test("a feed carries ids and times to the channel's members, never the words", a
   assert.equal(refused, "forbidden", "Robin may not join");
   await say(camille, c.id, "live words");
   await waitFor(() => heard.length > 0);
-  assert.deepEqual(Object.keys(heard[0]).sort(), ["author", "conversation_id", "created_at", "deleted_at", "edited_at", "id", "kind", "last_reply_at", "mention_all", "mentions", "pinned_at", "reply_count", "thread_id"]);
+  assert.deepEqual(Object.keys(heard[0]).sort(), ["also_channel", "author", "conversation_id", "created_at", "deleted_at", "edited_at", "id", "kind", "last_reply_at", "mention_all", "mentions", "pinned_at", "reply_count", "thread_id"]);
   assert.ok(!JSON.stringify(heard).includes("live words"));
   // Taken out of the channel, Sam is taken out of its live channel at once.
   const kicked = new Promise(resolve => room.onKicked(resolve));
@@ -463,3 +464,157 @@ async function waitFor(check, ms = 3000) {
     await new Promise(r => setTimeout(r, 20));
   }
 }
+
+// ---- The Slack redo (8 December 2026).
+
+test("a reply also sent to the channel shows there, counts as unread, and says its root", async () => {
+  const c = await channel(camille, "public", { members: [sam.id] });
+  const root = await say(camille, c.id, "Root of the thread");
+  await ok(sam, "PUT", `/conversations/${c.id}/read`, { message: root.id });
+  const reply = await ok(camille, "POST", `/conversations/${c.id}/messages`, { text: "Decided: ship Thursday", thread: root.id, alsoChannel: true });
+  assert.equal(reply.alsoChannel, true);
+  assert.deepEqual(reply.root, { id: root.id, author: camille.id, text: "Root of the thread" });
+  const page = await ok(sam, "GET", `/conversations/${c.id}/messages`);
+  assert.ok(page.messages.some(m => m.id === reply.id), "the page of the channel shows it");
+  const sidebar = await ok(sam, "GET", "/sidebar");
+  assert.equal(sidebar.conversations.find(x => x.id === c.id).unread, 1);
+  const thread = await ok(sam, "GET", `/threads/${root.id}`);
+  assert.ok(thread.replies.some(m => m.id === reply.id), "and the thread too");
+  const plain = await ok(camille, "POST", `/conversations/${c.id}/messages`, { text: "only in the thread", thread: root.id });
+  assert.ok(!(await ok(sam, "GET", `/conversations/${c.id}/messages`)).messages.some(m => m.id === plain.id));
+  assert.equal((await call(camille, "POST", `/conversations/${c.id}/messages`, { text: "x", alsoChannel: "yes" })).status, 400);
+  await ok(camille, "DELETE", `/messages/${reply.id}`);
+  assert.equal((await ok(sam, "GET", "/sidebar")).conversations.find(x => x.id === c.id).unread, 0);
+});
+
+test("a channel's topic is sealed, set by its members, and written as a line", async () => {
+  const c = await channel(camille, "public", { members: [sam.id] });
+  const updated = await ok(sam, "PATCH", `/conversations/${c.id}`, { topic: "  Launch   week  " });
+  assert.equal(updated.topic, "Launch week");
+  const [row] = await local.sql`select topic from conversations where id = ${c.id}`;
+  assert.match(row.topic, /^chest:sealed:/u);
+  assert.equal((await ok(sam, "GET", `/conversations/${c.id}/details`)).topic, "Launch week");
+  assert.ok((await ok(sam, "GET", `/conversations/${c.id}/messages`)).messages.some(m => m.kind === "topic"));
+  assert.equal((await call(robin, "PATCH", `/conversations/${c.id}`, { topic: "not mine" })).status, 403);
+  assert.ok((await ok(robin, "GET", "/conversations")).some(x => x.id === c.id && x.topic === "Launch week"), "Browse shows it");
+});
+
+test("a group mention reaches its members in the conversation, and an edit never adds one", async () => {
+  const design = groups[0];
+  const c = await channel(sam, "public", { members: [camille.id, robin.id] });
+  const m = await say(sam, c.id, `<!group:${design.id}> please review`);
+  assert.deepEqual(m.groups, [design.id]);
+  const [row] = await local.sql`select mentions from messages where id = ${m.id}`;
+  assert.deepEqual(row.mentions, [camille.id], "Camille is in Design and in the channel; Léa is in Design but not in it");
+  const plain = await say(sam, c.id, "no mention");
+  await ok(sam, "PATCH", `/messages/${plain.id}`, { text: `now <!group:${design.id}>` });
+  const [after] = await local.sql`select mentions, mention_groups from messages where id = ${plain.id}`;
+  assert.deepEqual([after.mentions, after.mention_groups], [[], []]);
+});
+
+test("mute greys a conversation: no notice, and only a mention by name counts", async () => {
+  const c = await channel(camille, "public", { members: [sam.id] });
+  await ok(sam, "PUT", `/conversations/${c.id}/settings`, { muted: true, notify: "all" });
+  const before = local.chest.notifications.length;
+  await say(camille, c.id, "<!channel> everyone");
+  await say(camille, c.id, "plain words");
+  await settled();
+  assert.ok(!local.chest.notifications.slice(before).some(i => i.member === sam.id), "nothing reaches Sam");
+  let mine = (await ok(sam, "GET", "/sidebar")).conversations.find(x => x.id === c.id);
+  assert.deepEqual([mine.muted, mine.mentions], [true, 0]);
+  await say(camille, c.id, `<@${sam.id}> you in particular`);
+  await settled();
+  mine = (await ok(sam, "GET", "/sidebar")).conversations.find(x => x.id === c.id);
+  assert.equal(mine.mentions, 1);
+  assert.ok(local.chest.notifications.slice(before).some(i => i.member === sam.id), "a mention by name is notified");
+});
+
+test("sections are a member's own: made, moved into, renamed, deleted", async () => {
+  const c = await channel(camille, "public");
+  const s = await ok(camille, "POST", "/sections", { name: "Projects" });
+  await ok(camille, "PUT", `/conversations/${c.id}/settings`, { section: s.id });
+  let side = await ok(camille, "GET", "/sidebar");
+  assert.equal(side.conversations.find(x => x.id === c.id).section, s.id);
+  assert.deepEqual(side.sections.map(x => x.name), ["Projects"]);
+  assert.equal((await call(sam, "PATCH", `/sections/${s.id}`, { name: "Mine" })).status, 404, "nobody else's");
+  const other = await ok(sam, "POST", "/sections", { name: "Sam's" });
+  assert.equal((await call(camille, "PUT", `/conversations/${c.id}/settings`, { section: other.id })).status, 400);
+  await ok(camille, "PATCH", `/sections/${s.id}`, { name: "Launch" });
+  await ok(camille, "DELETE", `/sections/${s.id}`);
+  side = await ok(camille, "GET", "/sidebar");
+  assert.deepEqual([side.sections.length, side.conversations.find(x => x.id === c.id).section], [0, null]);
+});
+
+test("a status: its words sealed, its emoji a sign, expired when its time is past; away and pause by hand", async () => {
+  const me = await ok(robin, "PUT", "/status", { emoji: "🌴", text: "On holiday", until: null, away: true });
+  assert.deepEqual([me.mood.emoji, me.mood.text, me.mood.away], ["🌴", "On holiday", true]);
+  const [row] = await local.sql`select text from statuses where member_id = ${robin.id}`;
+  assert.match(row.text, /^chest:sealed:/u);
+  const [seen] = await ok(sam, "GET", `/people?ids=${robin.id}`);
+  assert.equal(seen.mood.text, "On holiday");
+  await local.sql`update statuses set until = now() - interval '1 minute' where member_id = ${robin.id}`;
+  const [expired] = await ok(sam, "GET", `/people?ids=${robin.id}`);
+  assert.deepEqual([expired.mood.emoji, expired.mood.text, expired.mood.away], [null, null, true]);
+  assert.equal((await call(robin, "PUT", "/status", { emoji: "ab" })).status, 400);
+
+  // Paused: no notice until then.
+  const d = await ok(sam, "POST", "/direct", { members: [robin.id] });
+  await ok(robin, "PUT", "/status", { pausedUntil: new Date(Date.now() + 3600e3).toISOString() });
+  const before = local.chest.notifications.length;
+  await say(sam, d.id, "are you there?");
+  await settled();
+  assert.ok(!local.chest.notifications.slice(before).some(i => i.member === robin.id));
+  await ok(robin, "PUT", "/status", { pausedUntil: null, away: false });
+});
+
+test("Later: saved with a reminder on a quarter hour, reminded once by the schedule, completed", async () => {
+  const c = await channel(camille, "public", { members: [sam.id] });
+  const m = await say(camille, c.id, "Remember the invoices");
+  const soon = new Date(Date.now() + 3600e3);
+  soon.setUTCMinutes(0, 0, 0);
+  assert.equal((await call(sam, "PUT", `/messages/${m.id}/saved`, { on: true, remindAt: new Date(soon.getTime() + 7 * 60e3).toISOString() })).status, 400, "quarter hours only");
+  await ok(sam, "PUT", `/messages/${m.id}/saved`, { on: true, remindAt: soon.toISOString() });
+  let later = await ok(sam, "GET", "/later");
+  assert.deepEqual([later[0].message.id, later[0].remindAt], [m.id, soon.toISOString()]);
+  assert.equal((await ok(sam, "GET", "/sidebar")).laterCount, 1);
+  await local.sql`update saved set remind_at = now() - interval '1 minute' where message_id = ${m.id}`;
+  const before = local.chest.notifications.length;
+  assert.equal(await local.chest.run("reminders", local.url), 204);
+  assert.equal(await local.chest.run("reminders", local.url), 204);
+  const sent = local.chest.notifications.slice(before).filter(i => i.member === sam.id && i.key === `r:${m.id}`);
+  assert.equal(sent.length, 1, "once");
+  assert.ok(!JSON.stringify(sent).includes("invoices"), "never the words");
+  await ok(sam, "PUT", `/messages/${m.id}/saved`, { on: true, done: true });
+  assert.equal((await ok(sam, "GET", "/later")).length, 0);
+  later = await ok(sam, "GET", "/later?done");
+  assert.ok(later[0].doneAt);
+});
+
+test("Activity: mentions and reactions to the member's messages; Sent; a channel's files; Mark all read", async () => {
+  const c = await channel(lea, "public", { members: [hugo.id] });
+  const mine = await say(lea, c.id, "Léa's idea");
+  await ok(hugo, "PUT", `/messages/${mine.id}/reactions`, { emoji: "🎉", on: true });
+  await say(hugo, c.id, `<@${lea.id}> great idea`);
+  assert.ok((await ok(lea, "GET", "/sidebar")).reactionsUnread >= 1);
+  const items = await ok(lea, "GET", "/activity");
+  assert.deepEqual(items.slice(0, 2).map(i => i.kind), ["mention", "reaction"]);
+  await ok(lea, "PUT", "/activity/seen", {});
+  assert.equal((await ok(lea, "GET", "/sidebar")).reactionsUnread, 0);
+  assert.ok((await ok(lea, "GET", "/sent")).some(m => m.id === mine.id));
+  assert.deepEqual(await ok(lea, "GET", `/conversations/${c.id}/files`), []);
+  assert.ok((await ok(lea, "GET", "/sidebar")).conversations.some(x => x.unread > 0));
+  await ok(lea, "PUT", "/read", {});
+  assert.ok((await ok(lea, "GET", "/sidebar")).conversations.every(x => x.unread === 0));
+});
+
+test("search filters: has:link and has:pin, from a member's id", async () => {
+  const c = await channel(camille, "public");
+  const linked = await say(camille, c.id, "the zebra notes https://example.com/z");
+  const pinned = await say(camille, c.id, "zebra pinned");
+  await say(camille, c.id, "zebra plain");
+  await ok(camille, "PUT", `/messages/${pinned.id}/pin`, { on: true });
+  const ids = async q => (await ok(camille, "GET", `/search?q=${encodeURIComponent(q)}`)).messages.map(m => m.id);
+  assert.deepEqual(await ids("zebra has:link"), [linked.id]);
+  assert.deepEqual(await ids("zebra has:pin"), [pinned.id]);
+  assert.equal((await ids(`zebra from:${camille.id}`)).length, 3);
+});

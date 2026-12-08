@@ -39,9 +39,10 @@ test("markdown: any text parses in linear time, nesting bounded", () => {
   }
 });
 
-test("mentions: members, @channel, @here, never inside code", () => {
-  const found = u.mentions(`<@${id}> <!here> \`<!channel>\` <#12>`);
-  assert.deepEqual(found, { members: [id], channel: false, here: true, channels: [12] });
+test("mentions: members, groups, @channel, @here, never inside code", () => {
+  const group = "grp_design" + "a".repeat(20);
+  const found = u.mentions(`<@${id}> <!here> \`<!channel>\` <#12> <!group:${group}>`);
+  assert.deepEqual(found, { members: [id], groups: [group], channel: false, here: true, channels: [12] });
   assert.equal(u.mentions("<@mbr_notanid>").members.length, 0);
   assert.equal(u.plain(`hi <@${id}> *there*`, { member: () => "Camille", channel: () => "", special: k => k }), "hi @Camille there");
 });
@@ -60,8 +61,12 @@ test("emoji: a message of emoji only is shown large; a reaction is one emoji", (
 test("search: words, phrases and filters", () => {
   assert.deepEqual(u.parseQuery('Budget "Q4 draft" in:#board from:@sam has:file is:thread before:2026-10-01 after:2026-09-01 x:y'), {
     words: ["budget", "q4 draft", "x:y"], conversation: null, conversationName: "board", authors: [], authorNames: ["sam"],
-    hasFile: true, inThread: true, before: "2026-10-01", after: "2026-09-01",
+    hasFile: true, hasLink: false, hasPin: false, hasReaction: false, inThread: true, before: "2026-10-01", after: "2026-09-01",
   });
+  const now = new Date("2026-12-08T10:00:00Z");
+  const q = u.parseQuery("has:link has:pin has:reaction during:yesterday", now);
+  assert.deepEqual([q.hasLink, q.hasPin, q.hasReaction, q.after, q.before, q.words], [true, true, true, "2026-12-06", "2026-12-08", []]);
+  assert.equal(u.parseQuery("during:week", now).after, "2026-11-30");
   assert.equal(u.normalize("Élégant  CAFÉ"), "elegant cafe");
 });
 
@@ -70,7 +75,7 @@ test("routes: every page's address reads back as itself", () => {
     { view: "conversation", id: 12, thread: null, message: null },
     { view: "conversation", id: 12, thread: 340, message: null },
     { view: "conversation", id: 12, thread: null, message: 345 },
-    { view: "threads" }, { view: "mentions" }, { view: "saved" }, { view: "drafts" }, { view: "browse" },
+    { view: "threads" }, { view: "activity" }, { view: "later" }, { view: "drafts" }, { view: "browse" }, { view: "people" },
     { view: "search", q: "in:#design tiles" },
   ]) {
     const path = u.pathOf(route);
