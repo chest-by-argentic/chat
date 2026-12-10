@@ -1,1 +1,1 @@
-Package of chest-by-argentic/Chest-SDK, commit 1884800ff42acbcba0daff27dbd806cc2bb3b7b5, 2026-12-01: `chest-sdk-0.7.0.tgz`, packed by npm; do not edit here: `node scripts/sync-sdk.mjs` in the Chest's repository
+Package of chest-by-argentic/Chest-SDK, commit 8dcb8980851675c291106dd2099db7799f1d34e8, 2026-12-10: `chest-sdk-0.7.0.tgz`, packed by npm; do not edit here: `node scripts/sync-sdk.mjs` in the Chest's repository
