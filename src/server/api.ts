@@ -4,15 +4,17 @@ import { member, type Member } from "@argentic/chest-sdk/member";
 import * as files from "@argentic/chest-sdk/files";
 import { chest } from "@argentic/chest-sdk/chest";
 import { SealedLocked } from "@argentic/chest-sdk/errors";
-import type { NotifySetting, Sidebar, State } from "../shared/types.js";
-import { groupId, maxAbout, maxText, maxUpload, memberId } from "../shared/rules.js";
+import type { NotifySetting, Section, Sidebar, State } from "../shared/types.js";
+import { groupId, maxAbout, maxSection, maxSections, maxStatus, maxText, maxTopic, maxUpload, memberId, isEmoji } from "../shared/rules.js";
 import { db } from "./db.js";
 import { Problem, id, invalid, list, matching, oneOf, optionalId, optionalText, record, text } from "./problem.js";
 import * as conversations from "./conversations.js";
 import * as messages from "./messages.js";
 import * as people from "./people.js";
 import { parse as parseQuery, search } from "./search.js";
-import { threadsUnread } from "./counts.js";
+import { laterCount, reactionsUnread, threadsUnread } from "./counts.js";
+import { context, seal } from "./sealing.js";
+import * as live from "./live.js";
 
 // The tool's API, under /chest/api: JSON in and out, for the member the
 // Chest asserts on each request. Writes come from the tool's own pages:
@@ -73,24 +75,91 @@ export async function state(request: Request, who: Member): Promise<State> {
     locked = true;
   }
   const ids = new Set([who.id, ...list.flatMap(c => c.people)]);
+  const [seen] = await sql<{ activity_seen: Date }[]>`select activity_seen from people where member_id = ${who.id}`;
   return {
     threadsUnread: await threadsUnread(sql, who.id),
+    laterCount: await laterCount(sql, who.id),
+    reactionsUnread: await reactionsUnread(sql, who.id),
+    activitySeen: (seen?.activity_seen ?? new Date()).toISOString(),
+    sections: await sections(who.id),
     me: { id: who.id, name: who.name, isAdmin: who.isAdmin, language: who.language, timeZone: who.timeZone },
     organization: chest.organization.name,
     conversations: list,
-    people: await people.people(ids),
+    people: await people.people(ids, locked ? undefined : request),
     drafts,
     locked,
     now: new Date().toISOString(),
   };
 }
 
-// The sidebar alone: the conversations, their people, the threads unread.
+const sections = (member: string) => db()<Section[]>`select id, name, position from sections where member_id = ${member} order by position, id`;
+
+// The sidebar alone: the conversations, their people, the views' counts,
+// the member's sections.
 api.get("/sidebar", async c => {
   const who = c.get("who"), sql = db();
   const list = await conversations.list(sql, who);
-  const answer: Sidebar = { conversations: list, people: await people.people(list.flatMap(x => x.people)), threadsUnread: await threadsUnread(sql, who.id) };
+  const answer: Sidebar = {
+    conversations: list, people: await people.people(list.flatMap(x => x.people)), threadsUnread: await threadsUnread(sql, who.id),
+    laterCount: await laterCount(sql, who.id), reactionsUnread: await reactionsUnread(sql, who.id), sections: await sections(who.id),
+  };
   return c.json(answer);
+});
+
+// The member's own sections of the sidebar.
+api.post("/sections", async c => {
+  const b = await body(c), who = c.get("who");
+  const name = text(b["name"], maxSection, 1).trim();
+  if (!name) throw invalid();
+  const [{ n }] = await db()<{ n: number }[]>`select count(*)::int as n from sections where member_id = ${who.id}` as unknown as [{ n: number }];
+  if (n >= maxSections) throw new Problem(409, "too_many_sections");
+  const [made] = await db()<Section[]>`insert into sections (member_id, name, position) values (${who.id}, ${name}, ${n}) returning id, name, position`;
+  live.later.conversations([who.id]);
+  return c.json(made, 201);
+});
+api.patch("/sections/:id", async c => {
+  const b = await body(c), who = c.get("who");
+  const name = b["name"] === undefined ? null : text(b["name"], maxSection, 1).trim() || null;
+  const position = b["position"] === undefined ? null : typeof b["position"] === "number" && Number.isSafeInteger(b["position"]) ? b["position"] : (() => { throw invalid(); })();
+  const done = await db()`update sections set name = coalesce(${name}, name), position = coalesce(${position}, position) where id = ${param(c, "id")} and member_id = ${who.id} returning 1`;
+  if (!done.length) throw new Problem(404, "not_found");
+  live.later.conversations([who.id]);
+  return c.body(null, 204);
+});
+api.delete("/sections/:id", async c => {
+  await db()`delete from sections where id = ${param(c, "id")} and member_id = ${c.get("who").id}`;
+  live.later.conversations([c.get("who").id]);
+  return c.body(null, 204);
+});
+
+// The member's status: an emoji and a text (sealed) until a time, away set
+// by hand, notifications paused until a time. Each field given changes.
+api.put("/status", async c => {
+  const b = await body(c), who = c.get("who"), sql = db();
+  const time = (v: unknown) => {
+    if (v === null) return null;
+    const at = new Date(text(v, 40, 1));
+    if (Number.isNaN(at.getTime())) throw invalid("invalid_time");
+    return at;
+  };
+  const emoji = b["emoji"] === undefined ? undefined : b["emoji"] === null ? null : text(b["emoji"], 32, 1);
+  if (emoji && !isEmoji(emoji)) throw invalid("invalid_emoji");
+  const words = b["text"] === undefined ? undefined : b["text"] === null ? null : text(b["text"], maxStatus).replace(/\s+/gu, " ").trim() || null;
+  const [sealed] = words ? await seal([{ value: words, context: context.status(who.id) }]) : [null];
+  const until = b["until"] === undefined ? undefined : time(b["until"]);
+  const away = b["away"] === undefined ? undefined : flag(b["away"]);
+  const paused = b["pausedUntil"] === undefined ? undefined : time(b["pausedUntil"]);
+  await sql`insert into statuses (member_id) values (${who.id}) on conflict do nothing`;
+  await sql`update statuses set
+      emoji = ${emoji === undefined ? sql`emoji` : emoji},
+      text = ${words === undefined ? sql`text` : sealed ?? null},
+      until = ${until === undefined ? sql`until` : until},
+      away = ${away === undefined ? sql`away` : away},
+      paused_until = ${paused === undefined ? sql`paused_until` : paused},
+      updated_at = now()
+    where member_id = ${who.id}`;
+  const [me] = await people.people([who.id], c.req.raw);
+  return c.json(me);
 });
 
 // People and groups.
@@ -99,12 +168,16 @@ api.get("/people", async c => {
   if (q !== undefined) return c.json(await people.search(text(q, 100, 1)));
   const ids = (c.req.query("ids") ?? "").split(",").filter(Boolean);
   if (ids.length > 200) throw invalid();
-  return c.json(await people.people(ids.map(matching(memberId, "invalid_member"))));
+  return c.json(await people.people(ids.map(matching(memberId, "invalid_member")), c.req.raw));
+});
+api.get("/directory", async c => {
+  const after = c.req.query("after");
+  return c.json(await people.directory(c.req.raw, text(c.req.query("q") ?? "", 100), after ? text(after, 200, 1) : undefined));
 });
 api.get("/groups", async c => c.json((await people.groups()).map(g => ({ id: g.id, name: g.name, size: g.size }))));
 
 // Conversations.
-api.get("/conversations", async c => c.json(await conversations.browse(db(), c.get("who"))));
+api.get("/conversations", async c => c.json(await conversations.browse(db(), c.req.raw, c.get("who"))));
 api.post("/conversations", async c => {
   const b = await body(c);
   const kind = oneOf(b["kind"], ["public", "private"] as const);
@@ -116,23 +189,26 @@ api.post("/direct", async c => {
   const made = await conversations.direct(c.get("who"), memberIds(b["members"]));
   return c.json(await conversations.one(db(), c.get("who"), made));
 });
-api.get("/conversations/:id", async c => c.json(await conversations.one(db(), c.get("who"), param(c, "id"))));
+api.get("/conversations/:id", async c => c.json(await conversations.one(db(), c.get("who"), param(c, "id"), c.req.raw)));
 api.get("/conversations/:id/details", async c => c.json(await conversations.details(db(), c.req.raw, c.get("who"), param(c, "id"))));
 api.patch("/conversations/:id", async c => {
   const b = await body(c);
   await conversations.update(c.get("who"), param(c, "id"), {
     ...(b["name"] !== undefined ? { name: text(b["name"], 80, 1) } : {}),
     ...(b["about"] !== undefined ? { about: text(b["about"], maxAbout) } : {}),
+    ...(b["topic"] !== undefined ? { topic: text(b["topic"], maxTopic * 2) } : {}),
     ...(b["archived"] !== undefined ? { archived: flag(b["archived"]) } : {}),
     ...(b["confidential"] !== undefined ? { confidential: flag(b["confidential"]) } : {}),
   });
-  return c.json(await conversations.one(db(), c.get("who"), param(c, "id")));
+  return c.json(await conversations.one(db(), c.get("who"), param(c, "id"), c.req.raw));
 });
 api.put("/conversations/:id/settings", async c => {
   const b = await body(c);
   await conversations.settings(c.get("who"), param(c, "id"), {
     ...(b["notify"] !== undefined ? { notify: oneOf(b["notify"], ["default", "all", "mentions", "none"] as const) as NotifySetting } : {}),
     ...(b["starred"] !== undefined ? { starred: flag(b["starred"]) } : {}),
+    ...(b["muted"] !== undefined ? { muted: flag(b["muted"]) } : {}),
+    ...(b["section"] !== undefined ? { section: b["section"] === null ? 0 : id(b["section"]) } : {}),
   });
   return c.body(null, 204);
 });
@@ -163,6 +239,11 @@ api.put("/conversations/:id/read", async c => {
   return c.body(null, 204);
 });
 api.get("/conversations/:id/pinned", async c => c.json(await messages.pinned(c.req.raw, c.get("who"), param(c, "id"))));
+api.get("/conversations/:id/files", async c => c.json(await messages.shared(c.req.raw, c.get("who"), param(c, "id"))));
+api.put("/read", async c => {
+  await conversations.readAll(c.get("who"));
+  return c.body(null, 204);
+});
 
 // Messages.
 api.get("/conversations/:id/messages", async c => {
@@ -175,7 +256,7 @@ api.post("/conversations/:id/messages", async c => {
     const r = record(f);
     return { object: text(r["object"], 200, 1), name: text(r["name"], 255, 1) };
   });
-  return c.json(await messages.post(c.req.raw, c.get("who"), param(c, "id"), { text: text(b["text"] ?? "", maxText + 1000), thread: optionalId(b["thread"]), files: attached }), 201);
+  return c.json(await messages.post(c.req.raw, c.get("who"), param(c, "id"), { text: text(b["text"] ?? "", maxText + 1000), thread: optionalId(b["thread"]), alsoChannel: b["alsoChannel"] === undefined ? false : flag(b["alsoChannel"]), files: attached }), 201);
 });
 api.get("/messages", async c => {
   const ids = (c.req.query("ids") ?? "").split(",").filter(Boolean).map(id);
@@ -200,10 +281,15 @@ api.put("/messages/:id/pin", async c => {
   return c.body(null, 204);
 });
 api.put("/messages/:id/saved", async c => {
-  await messages.save(c.get("who"), param(c, "id"), flag((await body(c))["on"]));
+  const b = await body(c);
+  await messages.save(c.get("who"), param(c, "id"), {
+    on: flag(b["on"]),
+    ...(b["remindAt"] !== undefined ? { remindAt: b["remindAt"] === null ? null : text(b["remindAt"], 40, 1) } : {}),
+    ...(b["done"] !== undefined ? { done: flag(b["done"]) } : {}),
+  });
   return c.body(null, 204);
 });
-api.post("/messages/:id/unread", async c => c.json(await messages.markUnread(c.get("who"), param(c, "id"))));
+api.post("/messages/:id/unread", async c => c.json(await messages.markUnread(c.get("who"), param(c, "id"), c.req.query("thread") !== undefined)));
 
 // Threads.
 api.get("/threads/:id", async c => c.json(await messages.thread(c.req.raw, c.get("who"), param(c, "id"), query(c, "before") ?? undefined)));
@@ -219,7 +305,20 @@ api.put("/threads/:id/follow", async c => {
 // The member's views.
 api.get("/threads", async c => c.json(await messages.followed(c.req.raw, c.get("who"), query(c, "before") ?? undefined)));
 api.get("/mentions", async c => c.json(await messages.mentioning(c.req.raw, c.get("who"), query(c, "before") ?? undefined)));
-api.get("/saved", async c => c.json(await messages.savedBy(c.req.raw, c.get("who"), query(c, "before") ?? undefined)));
+api.get("/activity", async c => {
+  const before = c.req.query("before");
+  return c.json(await messages.activity(c.req.raw, c.get("who"), before ? text(before, 40, 1) : undefined));
+});
+api.put("/activity/seen", async c => {
+  await messages.seeActivity(c.get("who"));
+  return c.body(null, 204);
+});
+api.get("/later", async c => {
+  const offset = Number(c.req.query("offset") ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100_000) throw invalid();
+  return c.json(await messages.laterItems(c.req.raw, c.get("who"), c.req.query("done") !== undefined, offset));
+});
+api.get("/sent", async c => c.json(await messages.sent(c.req.raw, c.get("who"), query(c, "before") ?? undefined)));
 api.get("/drafts", async c => c.json(await messages.drafts(c.req.raw, c.get("who"))));
 api.put("/drafts", async c => {
   const b = await body(c);

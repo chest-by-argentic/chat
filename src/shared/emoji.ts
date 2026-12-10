@@ -95,7 +95,9 @@ export type Emoji = { emoji: string; name: string; words: string };
 // All of them, in their groups' order, found by their words in either
 // language.
 export const emoji: Emoji[] = groups.flatMap(g => g.list.map(([e, enWords, frWords]) => ({ emoji: e, name: enWords.split(" ")[0]!, words: `${enWords} ${frWords}`.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase() })));
-// The reactions offered at once, before the picker.
+// The picker's categories, in their order.
+export const categories: { key: string; list: Emoji[] }[] = groups.map(g => ({ key: g.key, list: emoji.filter(e => g.list.some(([x]) => x === e.emoji)) }));
+// The reactions offered at once, before the member has favourites.
 export const quick = ["👍", "❤️", "😂", "🎉", "👀", "✅"];
 
 // find lists the emoji whose words start with what was typed.

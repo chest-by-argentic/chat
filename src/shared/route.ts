@@ -4,7 +4,7 @@ import type { Route } from "./types.js";
 // render) and the page (where to go): /chest/c/12, /chest/c/12/t/340,
 // /chest/c/12?m=345, /chest/threads, /chest/search?q=…
 
-const views = ["threads", "mentions", "saved", "drafts", "browse"] as const;
+const views = ["threads", "activity", "later", "drafts", "browse", "people"] as const;
 
 export function routeOf(path: string, query: URLSearchParams): Route | null {
   const parts = path.replace(/\/+$/u, "").split("/").slice(2);

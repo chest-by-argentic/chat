@@ -3,8 +3,14 @@
 
 // A message's text, in characters (Slack's bound).
 export const maxText = 40000;
-// A channel's description.
+// A channel's description and topic.
 export const maxAbout = 1000;
+export const maxTopic = 250;
+// A status's text, a section's name.
+export const maxStatus = 100;
+export const maxSection = 80;
+// A member's own sections.
+export const maxSections = 30;
 // A channel's name: lowercase letters, digits, - and _.
 export const channelName = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
 // The people of a direct conversation, the member included.
@@ -45,4 +51,9 @@ export function isEmoji(text: string): boolean {
 // channels.
 export function resolvedNotify(kind: "public" | "private" | "direct", notify: "default" | "all" | "mentions" | "none"): "all" | "mentions" | "none" {
   return notify !== "default" ? notify : kind === "direct" ? "all" : "mentions";
+}
+
+// quarterHour says a time is on a quarter hour (reminders run then).
+export function quarterHour(at: Date): boolean {
+  return at.getUTCSeconds() === 0 && at.getUTCMilliseconds() === 0 && at.getUTCMinutes() % 15 === 0;
 }

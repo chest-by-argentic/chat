@@ -2,19 +2,19 @@
   "chest": "0.5",
   "name": "chat",
   "title": "Chat",
-  "description": "Channels, direct messages and threads, live. Every message is sealed; who writes where and when is not, nor are files yet.",
+  "description": "Team messaging like Slack, live. Every message is sealed; who writes where and when is not, nor are files yet.",
   "icon": "chest/icon.svg",
   "capabilities": ["database", "files", "members", "members.groups", "notifications", "realtime", "sealed"],
   "files": { "maxObject": "100 MiB" },
   "receives": ["member.*"],
-  "schedules": [{ "name": "tidy", "cron": "30 3 * * *" }],
+  "schedules": [{ "name": "tidy", "cron": "30 3 * * *" }, { "name": "reminders", "cron": "*/15 * * * *" }],
   "realtime": {
     "channels": [
       { "name": "everyone", "presence": true },
       { "name": "c:{id}", "join": { "table": "conversation_members", "key": "conversation_id", "member": "member_id" }, "send": true }
     ],
     "feeds": [
-      { "table": "messages", "channel": "c:{conversation_id}", "columns": ["id", "conversation_id", "thread_id", "author", "kind", "mentions", "mention_all", "created_at", "edited_at", "deleted_at", "pinned_at", "reply_count", "last_reply_at"] },
+      { "table": "messages", "channel": "c:{conversation_id}", "columns": ["id", "conversation_id", "thread_id", "also_channel", "author", "kind", "mentions", "mention_all", "created_at", "edited_at", "deleted_at", "pinned_at", "reply_count", "last_reply_at"] },
       { "table": "reactions", "channel": "c:{conversation_id}", "columns": ["message_id", "emoji", "member_id"] }
     ]
   },

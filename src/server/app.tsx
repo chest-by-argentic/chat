@@ -27,14 +27,14 @@ type Env = { Variables: { nonce: string } };
 export const app = new Hono<Env>();
 
 // Every answer carries the tool's own policy, a fresh nonce per answer: the
-// page's scripts and styles are the tool's own files; images come from the
+// page's scripts and styles are the tool's own files (no inline style); images come from the
 // tool's host (the Chest's signed file links and members' photos are on
 // it); the page connects to its host only (the API, the Chest's realtime).
 app.use(async (c, next) => {
   const nonce = randomBytes(16).toString("base64");
   c.set("nonce", nonce);
   await next();
-  c.header("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`);
+  c.header("Content-Security-Policy", `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'`);
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Referrer-Policy", "same-origin");
 });
@@ -67,7 +67,7 @@ async function page(request: Request, nonce: string): Promise<Response> {
   }
   if (route.view === "conversation") {
     try {
-      initial.conversation = await conversations.one(db(), who, route.id);
+      initial.conversation = await conversations.one(db(), who, route.id, initial.state.locked ? undefined : request);
       if (!initial.state.locked) {
         initial.page = await messages.page(request, who, route.id, route.message ? { around: route.message } : {});
         if (route.thread) initial.thread = await messages.thread(request, who, route.thread);
@@ -77,7 +77,7 @@ async function page(request: Request, nonce: string): Promise<Response> {
       const shown = [...(initial.page?.messages ?? []), ...(initial.thread ? [initial.thread.root, ...initial.thread.replies] : [])];
       const ids = new Set(shown.flatMap(m => [m.author, ...m.repliers, ...(m.meta?.members ?? []), ...m.reactions.flatMap(r => r.members)]));
       const named = new Set(initial.state.people.map(p => p.id));
-      initial.state.people.push(...await people([...ids].filter(id => !named.has(id))));
+      initial.state.people.push(...await people([...ids].filter(id => !named.has(id)), initial.state.locked ? undefined : request));
     } catch (error) {
       if (error instanceof SealedLocked) initial.state.locked = true;
       else if (error instanceof Problem && error.status === 404) initial.missing = true;

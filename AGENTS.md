@@ -19,7 +19,12 @@ contract it is written against.
   come through `on` and `onJoined`/`onResync`/`onKicked`/`onRefused`,
   members' messages through `peers` — `typing` only.
 - **No inline style or script**: the page's policy forbids them; use
-  classes, or set sizes through the CSSOM in an effect.
+  classes, or set sizes and places through the CSSOM in an effect. The
+  page renders in the browser from the JSON the server puts in it
+  (`src/server/document.ts`).
+- **The look**: black and white, hairlines, regular weights, ink as the
+  one action colour, blue for focus only; tokens at the top of
+  `src/client/styles.css`, light and dark.
 - **Migrations** only add: a migration that ran is never changed.
 - **Checks before a change is proposed**: `npm test`, `npm run
   test:browser` (Docker for PostgreSQL, Playwright's Chromium) and `npx

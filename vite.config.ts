@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
 import { defineConfig, type BuildEnvironmentOptions, type Plugin } from "vite";
 
-// Two builds of one source: the browser's (src/client/main.tsx — the
-// island and the styles) into dist/client/assets under fixed names, with
-// the tool's icon (chest/icon.svg, the one the Chest shows) as the page's;
+// Two builds of one source: the browser's (src/client/main.tsx — the page
+// and the styles) into dist/client/assets under fixed names, with the
+// tool's icon (chest/icon.svg, the one the Chest shows) as the page's and
+// the font (public/assets/fonts);
 // and the server's (vite build --ssr) into dist/server, its packages left
 // in node_modules.
 const icon: Plugin = {
@@ -26,6 +27,7 @@ const server = (test: boolean): BuildEnvironmentOptions => ({
   outDir: "dist/server",
   emptyOutDir: true,
   ssr: true,
+  copyPublicDir: false,
   minify: !test,
   rolldownOptions: { input: { main: "src/server/main.tsx", app: "src/server/app.tsx", ...(test ? { units: "test/units.ts" } : {}) }, output: { entryFileNames: "[name].js" } },
 });

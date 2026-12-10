@@ -1,88 +1,135 @@
-import { useEffect, useState, type ReactNode } from "react";
-import type { Conversation } from "../shared/types.js";
+import { useEffect, useState, type MouseEvent } from "react";
+import type { Conversation, Section } from "../shared/types.js";
+import type { Route } from "../shared/types.js";
 import { pathOf } from "../shared/route.js";
+import { time, day } from "../shared/format.js";
 import { draftKey } from "./store.js";
-import { titleOf, useActions, useStore, useWords } from "./context.js";
-import { Avatar, Icon, Presence } from "./bits.js";
-import { Menu } from "./Menu.js";
+import { nameOf, titleOf, useActions, useSnapshot, useStore, useWords } from "./context.js";
+import { Avatar, Icon, Menu, MenuList, copy, type IconName, type MenuItem } from "./ui.js";
 
-// The list of conversations: the member's views, their channels (starred
-// first), their direct messages (latest first). Unread conversations are
-// written in ink, read ones in grey; a count says mentions.
+// The sidebar: the organisation, Jump to, the member's views, their
+// sections of conversations, and themselves. States are ink and weight,
+// never colour.
+
+const foldedKey = "chat.folded";
+const readFolded = (): string[] => {
+  try {
+    const v = JSON.parse(localStorage.getItem(foldedKey) ?? "[]") as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+};
+
 export function Sidebar() {
   const w = useWords();
   const a = useActions();
   const organization = useStore(s => s.organization);
   const conversations = useStore(s => s.conversations);
-  const threadsUnread = useStore(s => s.threadsUnread);
-  // Drafts elsewhere than where the member is writing now.
-  const hasDrafts = useStore(s => Object.keys(s.drafts).some(k => !(s.route.view === "conversation" && k.startsWith(`${s.route.id}:`))));
-  const route = useStore(s => s.route);
-  const channels = conversations.filter(c => c.kind !== "direct").sort((x, y) => Number(y.starred) - Number(x.starred) || (x.name ?? "").localeCompare(y.name ?? ""));
-  const directs = conversations.filter(c => c.kind === "direct").sort((x, y) => (y.lastMessageAt ?? "").localeCompare(x.lastMessageAt ?? "") || y.id - x.id);
-  const mentions = conversations.reduce((n, c) => n + (c.notify === "none" ? 0 : c.mentions), 0);
-  const view = route.view;
+  const sections = useStore(s => s.sections);
+  const people = useStore(s => s.people);
+  const me = useStore(s => s.me.id);
+  const [folded, setFolded] = useState<string[]>([]);
+  useEffect(() => setFolded(readFolded()), []);
+  const fold = (key: string) => {
+    const next = folded.includes(key) ? folded.filter(k => k !== key) : [...folded, key];
+    setFolded(next);
+    try { localStorage.setItem(foldedKey, JSON.stringify(next)); } catch { /* kept for this page */ }
+  };
+
+  const open = conversations.filter(c => c.joined && !c.archived);
+  const known = new Set(sections.map(s => s.id));
+  const byName = (x: Conversation, y: Conversation) => Number(x.muted) - Number(y.muted) || titleOf(x, people, me, w).localeCompare(titleOf(y, people, me, w));
+  const byActivity = (x: Conversation, y: Conversation) => Number(x.muted) - Number(y.muted) || (y.lastMessageAt ?? "").localeCompare(x.lastMessageAt ?? "");
+  const sort = (list: Conversation[]) => [...list.filter(c => c.kind !== "direct").sort(byName), ...list.filter(c => c.kind === "direct").sort(byActivity)];
+  const starred = sort(open.filter(c => c.starred));
+  const rest = open.filter(c => !c.starred);
+  const own = (id: number) => sort(rest.filter(c => c.section === id));
+  const channels = rest.filter(c => c.kind !== "direct" && (c.section === null || !known.has(c.section))).sort(byName);
+  const direct = rest.filter(c => c.kind === "direct" && (c.section === null || !known.has(c.section))).sort(byActivity);
+
   return (
     <nav className="sidebar" aria-label={w.sidebar}>
-      <header className="sidebar-head">
-        <h1 className="org">{organization}</h1>
-        <button type="button" className="jump" onClick={() => a.openDialog({ kind: "switcher" })} aria-keyshortcuts="Control+K Meta+K">
-          <Icon name="search" size={16} />
-          <span>{w.jumpTo}</span>
-          <Shortcut />
-        </button>
+      <header className="side-head">
+        <span className="org" title={organization}>{organization}</span>
+        <button type="button" className="btn btn-ghost btn-icon btn-small" title={`${w.newMessage} (⌘N)`} aria-label={w.newMessage} onClick={() => a.openDialog({ kind: "direct" })}><Icon name="compose" /></button>
       </header>
-      <div className="sidebar-scroll">
-        <ul className="views">
-          <ViewLink view="threads" icon="threads" label={w.threads} current={view === "threads"} count={threadsUnread} dot />
-          <ViewLink view="mentions" icon="at" label={w.mentions} current={view === "mentions"} count={mentions} />
-          <ViewLink view="saved" icon="bookmark" label={w.saved} current={view === "saved"} count={0} />
-          {hasDrafts ? <ViewLink view="drafts" icon="pencil" label={w.drafts} current={view === "drafts"} count={0} /> : null}
-        </ul>
-        <Section title={w.channels} add={
-          <Menu label={w.addChannel} icon="plus" items={[
-            { label: w.newChannel, run: () => a.openDialog({ kind: "create" }) },
-            { label: w.browseChannels, run: () => a.openDialog({ kind: "browse" }) },
-          ]} />
-        }>
-          {channels.map(c => <Row key={c.id} c={c} />)}
-        </Section>
-        <Section title={w.directMessages} add={
-          <button type="button" className="icon-button" onClick={() => a.openDialog({ kind: "direct" })} aria-label={w.newMessage} title={w.newMessage}><Icon name="plus" size={16} /></button>
-        }>
-          {directs.map(c => <Row key={c.id} c={c} />)}
-        </Section>
+      <button type="button" className="jump" onClick={() => a.openDialog({ kind: "switcher" })}>
+        <Icon name="search" size={14} /><span>{w.jumpTo}</span><kbd>⌘K</kbd>
+      </button>
+      <div className="side-scroll">
+        <Views />
+        {starred.length ? <Group id="starred" name={w.starred} folded={folded.includes("starred")} onFold={() => fold("starred")} list={starred} /> : null}
+        {sections.map(s => <Group key={s.id} id={`s${s.id}`} name={s.name} section={s} folded={folded.includes(`s${s.id}`)} onFold={() => fold(`s${s.id}`)} list={own(s.id)} />)}
+        <Group id="channels" name={w.channels} folded={folded.includes("channels")} onFold={() => fold("channels")} list={channels} add={[
+          { label: w.createChannel, icon: "plus", run: () => a.openDialog({ kind: "create" }) },
+          { label: w.browseChannels, icon: "hash", run: () => void a.go({ view: "browse" }) },
+        ]} />
+        <Group id="direct" name={w.directMessages} folded={folded.includes("direct")} onFold={() => fold("direct")} list={direct} add={[
+          { label: w.newMessage, icon: "compose", run: () => a.openDialog({ kind: "direct" }) },
+          { label: w.directory, icon: "people", run: () => void a.go({ view: "people" }) },
+        ]} />
       </div>
+      <Me />
     </nav>
   );
 }
 
-function ViewLink({ view, icon, label, current, count, dot }: { view: "threads" | "mentions" | "saved" | "drafts"; icon: "threads" | "at" | "bookmark" | "pencil"; label: string; current: boolean; count: number; dot?: boolean }) {
-  const a = useActions();
+function Views() {
   const w = useWords();
-  return (
+  const a = useActions();
+  const route = useStore(s => s.route);
+  const threads = useStore(s => s.threadsUnread);
+  const mentions = useStore(s => s.conversations.reduce((n, c) => n + (c.notify === "none" ? 0 : c.mentions), 0));
+  const reactions = useStore(s => s.reactionsUnread);
+  const later = useStore(s => s.laterCount);
+  const drafts = useStore(s => Object.keys(s.drafts).length);
+  const item = (view: "threads" | "activity" | "later" | "drafts", icon: IconName, label: string, count: number, ink: boolean, shown = true) => shown ? (
     <li>
-      <a href={pathOf({ view })} className={count > 0 ? "row unread" : "row"} aria-current={current ? "page" : undefined}
+      <a href={pathOf({ view })} className={`side-row view${route.view === view ? " is-open" : ""}${ink ? " is-unread" : ""}`} aria-current={route.view === view ? "page" : undefined}
         onClick={e => { e.preventDefault(); void a.go({ view }); }}>
-        <Icon name={icon} size={16} />
-        <span className="row-name">{label}</span>
-        {count > 0 ? (dot ? <span className="dot" role="img" aria-label={w.unread(count)} /> : <span className="pill" aria-label={w.mentionCount(count)}>{count > 99 ? "99+" : count}</span>) : null}
+        <span className="side-icon"><Icon name={icon} /></span>
+        <span className="side-name">{label}</span>
+        {count ? <span className={ink ? "badge" : "count"}>{count > 99 ? "99+" : count}</span> : null}
       </a>
     </li>
+  ) : null;
+  return (
+    <ul className="side-views">
+      {item("threads", "threads", w.threads, threads, threads > 0)}
+      {item("activity", "at", w.activity, mentions, mentions > 0 || reactions > 0)}
+      {item("later", "later", w.later, later, false)}
+      {item("drafts", "compose", w.draftsSent, drafts, false)}
+    </ul>
   );
 }
 
-function Section({ title, add, children }: { title: string; add: ReactNode; children: ReactNode }) {
-  const [open, setOpen] = useState(true);
+function Group({ id, name, list, folded, onFold, add, section }: { id: string; name: string; list: Conversation[]; folded: boolean; onFold: () => void; add?: MenuItem[]; section?: Section }) {
+  const w = useWords();
+  const a = useActions();
+  const viewing = useStore(s => (s.route.view === "conversation" ? s.route.id : null));
+  const shown = folded ? list.filter(c => c.id === viewing || (!c.muted && (c.unread > 0 || c.mentions > 0))) : list;
+  const menu: MenuItem[] = [
+    ...(add ?? []),
+    ...(section ? [
+      { label: w.renameSection, icon: "edit" as const, run: () => a.openDialog({ kind: "section", id: section.id, name: section.name }) },
+      { label: w.deleteSection, icon: "trash" as const, danger: true, run: () => a.openDialog({ kind: "confirm", text: w.confirmDeleteSection(section.name), action: w.deleteSection, danger: true, run: () => a.deleteSection(section.id) }) },
+    ] : []),
+    ...(add || section ? ["separator" as const] : []),
+    { label: w.createSection, icon: "plus", run: () => a.openDialog({ kind: "section" }) },
+  ];
   return (
-    <section className="section">
-      <div className="section-head">
-        <button type="button" className="section-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <Icon name="chevron" size={12} />{title}
+    <section className="side-group" aria-labelledby={`g-${id}`}>
+      <div className="side-group-head">
+        <button type="button" className="side-fold" aria-expanded={!folded} aria-label={w.collapse(name)} onClick={onFold} id={`g-${id}`}>
+          <Icon name={folded ? "right" : "down"} size={12} /><span>{name}</span>
         </button>
-        {add}
+        <Menu label={w.sectionActions(name)} icon="more" items={menu} className="btn btn-ghost btn-icon btn-small side-group-menu" />
+        {add ? <Menu label={(add[0] as { label: string }).label} icon="plus" items={add} className="btn btn-ghost btn-icon btn-small side-group-add" /> : null}
       </div>
-      {open ? <ul>{children}</ul> : null}
+      <ul>
+        {shown.map(c => <Row key={c.id} c={c} />)}
+      </ul>
     </section>
   );
 }
@@ -90,37 +137,105 @@ function Section({ title, add, children }: { title: string; add: ReactNode; chil
 function Row({ c }: { c: Conversation }) {
   const w = useWords();
   const a = useActions();
+  const snapshot = useSnapshot();
   const people = useStore(s => s.people);
   const me = useStore(s => s.me.id);
-  const current = useStore(s => s.route.view === "conversation" && s.route.id === c.id);
-  const draft = useStore(s => !current && !!s.drafts[draftKey(c.id, null)]);
-  const muted = c.notify === "none";
-  const unread = !muted && c.unread > 0;
-  const count = muted ? 0 : c.kind === "direct" ? c.unread : c.mentions;
-  const title = titleOf(c, people, me, w);
-  const other = c.kind === "direct" ? c.people.find(p => p !== me) ?? me : null;
-  const label = [title, c.kind === "private" ? w.privateChannel : null, unread ? w.unread(c.unread) : null, count ? w.mentionCount(count) : null].filter(Boolean).join(", ");
+  const open = useStore(s => s.route.view === "conversation" && s.route.id === c.id);
+  const draft = useStore(s => !!s.drafts[draftKey(c.id, null)]);
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null);
+  const name = titleOf(c, people, me, w);
+  const others = c.people.filter(p => p !== me);
+  const person = c.kind === "direct" && others.length <= 1 ? people[others[0] ?? me] : undefined;
+  const unread = !c.muted && (c.unread > 0 || c.mentions > 0);
+  const route: Route = { view: "conversation", id: c.id, thread: null, message: null };
+  const contextMenu = (e: MouseEvent) => {
+    e.preventDefault();
+    setAt({ x: e.clientX, y: e.clientY });
+  };
   return (
-    <li>
-      <a href={pathOf({ view: "conversation", id: c.id, thread: null, message: null })} className={`row${unread ? " unread" : ""}${muted ? " muted" : ""}`}
-        aria-current={current ? "page" : undefined} aria-label={label}
-        onClick={e => { e.preventDefault(); void a.go({ view: "conversation", id: c.id, thread: null, message: null }); }}>
-        {c.kind === "direct"
-          ? <span className="row-avatar"><Avatar person={people[other!]} size={20} /></span>
-          : <Icon name={c.kind === "private" ? "lock" : "hash"} size={16} />}
-        <span className="row-name">{title}</span>
-        {c.kind === "direct" && c.people.length <= 2 ? <Presence id={other!} /> : null}
-        {draft ? <Icon name="pencil" size={14} /> : null}
-        {count > 0 ? <span className="pill" aria-hidden="true">{count > 99 ? "99+" : count}</span> : unread ? <span className="dot" aria-hidden="true" /> : null}
+    <li className="side-item">
+      <a href={pathOf(route)} className={`side-row${open ? " is-open" : ""}${unread ? " is-unread" : ""}${c.muted ? " is-muted" : ""}`} aria-current={open ? "page" : undefined}
+        onClick={e => { e.preventDefault(); void a.go(route); }} onContextMenu={contextMenu}>
+        <span className="side-icon">
+          {c.kind === "public" ? <Icon name="hash" /> : c.kind === "private" ? <Icon name="lock" /> : person ? <Avatar person={person} size={20} presence /> : <span className="group-count">{others.length}</span>}
+        </span>
+        <span className="side-name">{name}</span>
+        {person?.mood?.emoji ? <span className="side-mood" aria-hidden="true">{person.mood.emoji}</span> : null}
+        {draft && !open ? <Icon name="compose" size={12} label={w.drafts} /> : null}
+        {c.muted ? <Icon name="bellOff" size={12} label={w.muted} /> : null}
+        {c.mentions > 0 || (c.kind === "direct" && c.unread > 0 && !c.muted) ? <span className="badge" aria-label={w.mentionCount(c.mentions || c.unread)}>{Math.max(c.mentions, c.kind === "direct" ? c.unread : 0)}</span> : null}
       </a>
+      <span className="side-row-menu">
+        <Menu label={w.conversationActions(name)} items={() => conversationMenu(c, a, w, snapshot)} />
+      </span>
+      {at ? <MenuList items={conversationMenu(c, a, w, snapshot)} label={w.conversationActions(name)} at={at} onClose={() => setAt(null)} /> : null}
     </li>
   );
 }
 
-// Shortcut shows the switcher's keys as this computer writes them, once
-// the page knows which it is (the server cannot).
-function Shortcut() {
-  const [keys, setKeys] = useState("");
-  useEffect(() => setKeys(/Mac|iPhone|iPad/u.test(navigator.platform) ? "⌘K" : "Ctrl K"), []);
-  return keys ? <kbd>{keys}</kbd> : null;
+// conversationMenu is what a conversation's menu offers, in the sidebar
+// and in its header.
+export function conversationMenu(c: Conversation, a: ReturnType<typeof useActions>, w: ReturnType<typeof useWords>, snapshot: ReturnType<typeof useSnapshot>): MenuItem[] {
+  const s = snapshot();
+  const notify = (value: Conversation["notify"], label: string) => ({ label, checked: c.notify === value || (value === (c.kind === "direct" ? "all" : "mentions") && c.notify === "default"), run: () => void a.settings(c.id, { notify: value }) });
+  return [
+    ...(c.unread > 0 || c.mentions > 0 ? [{ label: w.markRead, icon: "check" as const, run: () => void a.markRead(c.id) }] : []),
+    { label: c.starred ? w.unstar : w.star, icon: "star", run: () => void a.settings(c.id, { starred: !c.starred }) },
+    { label: c.muted ? w.unmute : w.mute, icon: c.muted ? "bell" : "bellOff", run: () => void a.settings(c.id, { muted: !c.muted }) },
+    { label: w.notifications, icon: "bell", run: () => undefined, items: [notify("all", w.notifyAll), notify("mentions", w.notifyMentions), notify("none", w.notifyNone)] },
+    { label: w.moveTo, icon: "right", run: () => undefined, items: [
+      { label: c.kind === "direct" ? w.directMessages : w.channels, checked: c.section === null, run: () => void a.settings(c.id, { section: null }) },
+      ...s.sections.map(x => ({ label: x.name, checked: c.section === x.id, run: () => void a.settings(c.id, { section: x.id }) })),
+      "separator",
+      { label: w.newSection, run: () => a.openDialog({ kind: "section", move: c.id }) },
+    ] },
+    "separator",
+    { label: w.copyLink, icon: "link", run: () => void copy(location.origin + pathOf({ view: "conversation", id: c.id, thread: null, message: null }), () => a.toast(w.linkCopied)) },
+    ...(c.kind !== "direct" && !c.isDefault && c.joined ? ["separator" as const, { label: w.leave, danger: true, run: () => a.openDialog({ kind: "confirm", text: w.confirmLeave(c.name!), action: w.leave, run: () => a.leave(c.id) }) }] : []),
+  ];
+}
+
+// Me is the member at the foot of the sidebar: their face, status, and
+// the menu of their status, away and paused notifications.
+function Me() {
+  const w = useWords();
+  const a = useActions();
+  const meId = useStore(s => s.me.id);
+  const me = useStore(s => s.people[s.me.id]);
+  const zone = useStore(s => s.me.timeZone);
+  const now = useStore(s => s.now);
+  const mood = me?.mood;
+  const inMinutes = (n: number) => new Date(Date.now() + n * 60_000).toISOString();
+  const at9 = (days: number) => { const d = new Date(); d.setDate(d.getDate() + days); d.setHours(9, 0, 0, 0); return d.toISOString(); };
+  const nextMonday = () => { const d = new Date(); return at9(((8 - d.getDay()) % 7) || 7); };
+  const until = mood?.pausedUntil ? `${day(mood.pausedUntil, zone, w, new Date(now))} ${time(mood.pausedUntil, zone, w)}` : null;
+  const items: MenuItem[] = [
+    { heading: nameOf(me, w) },
+    { label: mood?.emoji || mood?.text ? w.editStatus : w.setStatus, icon: "smile", run: () => a.openDialog({ kind: "status" }) },
+    ...(mood?.emoji || mood?.text ? [{ label: w.clearStatus, icon: "close" as const, run: () => void a.setMood({ emoji: null, text: null, until: null }) }] : []),
+    { label: mood?.away ? w.setActive : w.setAway, icon: "unread", run: () => void a.setMood({ away: !mood?.away }) },
+    until
+      ? { label: w.resume, icon: "bell", hint: w.pausedUntil(until), run: () => void a.setMood({ pausedUntil: null }) }
+      : { label: w.pauseNotifications, icon: "bellOff", run: () => undefined, items: [
+          { label: w.for30, run: () => void a.setMood({ pausedUntil: inMinutes(30) }) },
+          { label: w.for60, run: () => void a.setMood({ pausedUntil: inMinutes(60) }) },
+          { label: w.for120, run: () => void a.setMood({ pausedUntil: inMinutes(120) }) },
+          { label: w.untilTomorrow, run: () => void a.setMood({ pausedUntil: at9(1) }) },
+          { label: w.untilNextWeek, run: () => void a.setMood({ pausedUntil: nextMonday() }) },
+        ] },
+    "separator",
+    { label: w.profile, icon: "people", run: () => a.openPanel({ kind: "profile", id: meId }) },
+    { label: w.shortcuts, icon: "info", hint: "⌘/", run: () => a.openDialog({ kind: "shortcuts" }) },
+  ];
+  return (
+    <footer className="side-me">
+      <Menu label={w.me} items={items} className="me-button" align="start">
+        <Avatar person={me} size={28} presence />
+        <span className="me-text">
+          <span className="me-name">{nameOf(me, w)}</span>
+          <span className="me-status">{mood?.emoji ? `${mood.emoji} ` : ""}{mood?.text ?? (until ? w.pausedUntil(until) : mood?.away ? w.away : w.active)}</span>
+        </span>
+      </Menu>
+    </footer>
+  );
 }

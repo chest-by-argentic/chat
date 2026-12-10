@@ -1,10 +1,9 @@
-import { hydrateRoot } from "react-dom/client";
-import { islands } from "../ui/islands.js";
+import { createRoot } from "react-dom/client";
+import type { Initial } from "../shared/types.js";
+import { App } from "../ui/App.js";
 import "./styles.css";
 
-// Hydrates each island the server rendered, with the props it rendered it
-// with; the rest of the page stays the server's HTML.
-for (const element of document.querySelectorAll<HTMLElement>("[data-island]")) {
-  const Component = islands[element.dataset["island"] ?? ""];
-  if (Component) hydrateRoot(element, <Component {...JSON.parse(element.dataset["props"] ?? "{}")} />);
-}
+// The page starts from what the server put in it (the member's state and
+// the route's content) and renders in the browser.
+const initial = JSON.parse(document.getElementById("initial")?.textContent ?? "null") as Initial;
+createRoot(document.getElementById("app")!).render(<App initial={initial} />);

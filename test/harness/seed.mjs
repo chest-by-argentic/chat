@@ -48,6 +48,12 @@ export async function seed(local) {
   await r("PUT", `/messages/${kickoff.id}/reactions`, { emoji: "🎉", on: true });
   await say(s, design.id, `> the \`pill\` for counts\nBlack on white, square, *no* colour. <@${camille.id}> can you share the PDF?`);
   await say(r, design.id, "Here is the review agenda: https://example.com/review — ten minutes each.");
+  await c("PATCH", `/conversations/${design.id}`, { topic: "Thursday review: tiles, contrast, counts" });
+  await r("POST", `/conversations/${design.id}/messages`, { text: "Summary for everyone: grid 24, contrast passes, counts in ink.", thread: kickoff.id, alsoChannel: true });
+  await say(l, design.id, `<!group:${groups[0].id}> the guidelines PDF is in the thread above 👆 ${local.url}/chest/c/${design.id}?m=${kickoff.id}`);
+  await c("PUT", "/status", { emoji: "🎨", text: "Reviewing tiles", until: null });
+  await s("PUT", "/status", { emoji: "🚆", text: "Commuting", until: null });
+  await c("PUT", `/messages/${kickoff.id}/saved`, { on: true });
   await say(c, board.id, "Q4 budget draft is ready for review.");
   const dm = await s("POST", "/direct", { members: [camille.id] });
   await say(s, dm.id, "Do you have five minutes after the review?");
